@@ -17,12 +17,12 @@ jobs:
 
       - name: Delete branch
         run: |
-          branch_name=$(echo "${{ github.event.pull_request.head.ref }}")
-          if [ "$branch" != "refs/heads/main" ] && [ "$branch" != "refs/heads/master" ]; then
-            echo "Deleting branch ${branch_name}"
-            git push origin --delete $branch_name
-          else
+          if [ "$BRANCH_NAME" = "main" ] || [ "$BRANCH_NAME" = "master" ]; then
             echo "Skipping deletion of main or master branch"
+            exit 0
           fi
+          echo "Deleting branch ${BRANCH_NAME}"
+          git push origin --delete -- "refs/heads/${BRANCH_NAME}"
         env:
+          BRANCH_NAME: ${{ github.event.pull_request.head.ref }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
