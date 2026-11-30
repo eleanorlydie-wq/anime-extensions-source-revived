@@ -190,7 +190,7 @@ jobs:
 
       - name: Create repo artifacts
         run: |
-          cd ${{ github.ref_name }}
+          cd "$GITHUB_REF_NAME"
           python ./.github/scripts/move-built-apks.py
           INSPECTOR_LINK="$(curl -s "https://api.github.com/repos/eleanorlydie-wq/aniyomi-extensions-inspector/releases/latest" | jq -r '.assets[0].browser_download_url')"
           curl -L "$INSPECTOR_LINK" -o ./Inspector.jar
@@ -212,7 +212,7 @@ jobs:
           DELETE: ${{ needs.prepare.outputs.delete }}
         run: |
           cd repo
-          python ../${{ github.ref_name }}/.github/scripts/merge-repo.py "$DELETE" '${{ github.ref_name }}/repo'
+          python "../$GITHUB_REF_NAME/.github/scripts/merge-repo.py" "$DELETE" "$GITHUB_REF_NAME/repo"
 
       - name: Deploy repo
         uses: EndBug/add-and-commit@290ea2c423ad77ca9c62ae0f5b224379612c0321 # v10.0.0
