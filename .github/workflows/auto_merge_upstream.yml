@@ -18,6 +18,12 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Harden runner
+        if: runner.os == 'Linux'
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
       - name: Set env
         run: |
           echo "UPSTREAM_URL=https://kohiden.xyz/Kohi-den/extensions-source.git" >> $GITHUB_ENV
