@@ -17,13 +17,13 @@ import aniyomi.lib.youruploadextractor.YourUploadExtractor
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
+import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.ParsedAnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.util.asJsoup
-import keiyoushi.utils.catchingFlatMapBlocking
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parallelCatchingFlatMapBlocking
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -42,22 +42,22 @@ class Latanime :
 
     override val lang = "es"
 
-    override val supportsLatest = false
+    override val supportsLatest = true
 
     private val preferences by getPreferencesLazy()
 
     // ============================== Popular ===============================
 
-    override fun popularAnimeSelector(): String = "div.row > div"
+    override fun popularAnimeSelector(): String = "div.row > div:has(a[href*=/anime/])"
 
     override fun popularAnimeRequest(page: Int): Request = GET("$baseUrl/emision?p=$page")
 
     override fun popularAnimeFromElement(element: Element): SAnime {
         val anime = SAnime.create()
 
-        anime.setUrlWithoutDomain(element.selectFirst("a")!!.attr("href").toHttpUrl().encodedPath)
-        anime.title = element.selectFirst("div.seriedetails > h3")!!.text()
-        anime.thumbnail_url = element.selectFirst("img")!!.attr("src")
+        anime.setUrlWithoutDomain(element.selectFirst("a[href*=/anime/]")!!.attr("href").toHttpUrl().encodedPath)
+        anime.title = element.selectFirst("div.seriedetails > h2, div.seriedetails > h3")!!.text()
+        anime.thumbnail_url = element.imageUrl()
 
         return anime
     }
@@ -66,17 +66,28 @@ class Latanime :
 
     // =============================== Latest ===============================
 
-    override fun latestUpdatesNextPageSelector(): String = throw UnsupportedOperationException()
+    override fun latestUpdatesRequest(page: Int): Request = GET(baseUrl)
 
-    override fun latestUpdatesFromElement(element: Element): SAnime = throw UnsupportedOperationException()
+    // The home page lists the newest episodes: /ver/<anime>-episodio-<number>
+    override fun latestUpdatesSelector(): String = "article > a[href*=/ver/]"
 
-    override fun latestUpdatesRequest(page: Int): Request = throw UnsupportedOperationException()
+    override fun latestUpdatesParse(response: Response): AnimesPage {
+        val animes = response.asJsoup().select(latestUpdatesSelector()).map(::latestUpdatesFromElement)
+        return AnimesPage(animes.distinctBy { it.url }, false)
+    }
 
-    override fun latestUpdatesSelector(): String = throw UnsupportedOperationException()
+    override fun latestUpdatesFromElement(element: Element): SAnime = SAnime.create().apply {
+        val slug = element.attr("href").substringAfter("/ver/").replace(EPISODE_SUFFIX_REGEX, "")
+        setUrlWithoutDomain("/anime/$slug")
+        title = element.selectFirst("div.info > h3")!!.text().replace(EPISODE_PREFIX_REGEX, "")
+        thumbnail_url = element.imageUrl()
+    }
+
+    override fun latestUpdatesNextPageSelector(): String? = null
 
     // =============================== Search ===============================
 
-    override fun searchAnimeSelector(): String = "div.row > div:has(a)"
+    override fun searchAnimeSelector(): String = popularAnimeSelector()
 
     override fun searchAnimeFromElement(element: Element): SAnime = popularAnimeFromElement(element)
 
@@ -88,14 +99,22 @@ class Latanime :
         val yearFilter = filterList.find { it is YearFilter } as YearFilter
         val genreFilter = filterList.find { it is GenreFilter } as GenreFilter
         val letterFilter = filterList.find { it is LetterFilter } as LetterFilter
+        val categoryFilter = filterList.find { it is CategoryFilter } as CategoryFilter
 
-        return when {
-            query.isNotBlank() -> GET("$baseUrl/buscar?q=$query&p=$page")
-
-            else -> {
-                GET("$baseUrl/animes?fecha=${yearFilter.toUriPart()}&genero=${genreFilter.toUriPart()}&letra=${letterFilter.toUriPart()}")
+        val url = baseUrl.toHttpUrl().newBuilder().apply {
+            if (query.isNotBlank()) {
+                addPathSegment("buscar")
+                addQueryParameter("q", query)
+            } else {
+                addPathSegment("animes")
+                addQueryParameter("fecha", yearFilter.toUriPart())
+                addQueryParameter("genero", genreFilter.toUriPart())
+                addQueryParameter("letra", letterFilter.toUriPart())
+                addQueryParameter("categoria", categoryFilter.toUriPart())
             }
-        }
+            addQueryParameter("p", page.toString())
+        }.build()
+        return GET(url)
     }
 
     // ============================== Filters ===============================
@@ -105,6 +124,7 @@ class Latanime :
         YearFilter(),
         GenreFilter(),
         LetterFilter(),
+        CategoryFilter(),
     )
 
     private class YearFilter :
@@ -112,6 +132,7 @@ class Latanime :
             "Año",
             arrayOf(
                 Pair("Seleccionar", "false"),
+                Pair("2026", "2026"),
                 Pair("2025", "2025"),
                 Pair("2024", "2024"),
                 Pair("2023", "2023"),
@@ -210,6 +231,8 @@ class Latanime :
                 Pair("Donghua", "donghua"),
                 Pair("Blu-ray", "blu-ray"),
                 Pair("Monogatari", "monogatari"),
+                Pair("Suspenso", "suspenso"),
+                Pair("Isekai", "isekai"),
             ),
         )
 
@@ -248,6 +271,34 @@ class Latanime :
             ),
         )
 
+    private class CategoryFilter :
+        UriPartFilter(
+            "Categoría",
+            arrayOf(
+                Pair("Seleccionar", "false"),
+                Pair("Anime", "anime"),
+                Pair("Ova", "ova"),
+                Pair("Película", "Película"),
+                Pair("Especial", "especial"),
+                Pair("Corto", "corto"),
+                Pair("Ona", "ona"),
+                Pair("Donghua", "donghua"),
+                Pair("Sin Censura", "sin-censura"),
+                Pair("Preestreno", "preestreno"),
+                Pair("Película 1080p", "pelicula-1080p"),
+                Pair("Latino", "latino"),
+                Pair("Película Latino", "Película Latino"),
+                Pair("Castellano", "castellano"),
+                Pair("Película Castellano", "Película Castellano"),
+                Pair("Ova Latino", "ova-latino"),
+                Pair("Ova Castellano", "ova-castellano"),
+                Pair("Latino Sin Censura", "latino-sin-censura"),
+                Pair("Live Action", "live-action"),
+                Pair("Cartoon", "Cartoon"),
+                Pair("Catalán", "catalan"),
+            ),
+        )
+
     private open class UriPartFilter(displayName: String, val vals: Array<Pair<String, String>>) : AnimeFilter.Select<String>(displayName, vals.map { it.first }.toTypedArray()) {
         fun toUriPart() = vals[state].second
     }
@@ -256,9 +307,21 @@ class Latanime :
 
     override fun animeDetailsParse(document: Document): SAnime {
         val anime = SAnime.create()
-        anime.title = document.select("div.row > div > h2").text()
-        anime.genre = document.select("div.row > div > a:has(div.btn)").eachText().joinToString(separator = ", ")
-        anime.description = document.selectFirst("div.row > div > p.my-2")!!.text()
+        anime.title = document.selectFirst("h1")!!.text()
+        anime.genre = document.select("a[href*=/genero/]").eachText().joinToString()
+        anime.description = listOfNotNull(
+            document.selectFirst("p.my-2")?.text(),
+            document.selectFirst("p.fs-6")?.text(),
+        ).joinToString("\n\n")
+        // The state is a class name: "btn-estado estreno" or "btn-estado finalizado"
+        val state = document.selectFirst("button.btn-estado:not(#follow_d)")
+        anime.status = when {
+            state == null -> SAnime.UNKNOWN
+            state.hasClass("finalizado") -> SAnime.COMPLETED
+            state.hasClass("estreno") -> SAnime.ONGOING
+            else -> SAnime.UNKNOWN
+        }
+        document.selectFirst("img.img-fluid2")?.imageUrl()?.let { anime.thumbnail_url = it }
         return anime
     }
 
@@ -269,12 +332,13 @@ class Latanime :
         return document.select(episodeListSelector()).map { episodeFromElement(it) }.reversed()
     }
 
-    override fun episodeListSelector() = "div.row > div > div.row > div > a"
+    override fun episodeListSelector() = "a[href*=/ver/]:has(div.cap-layout)"
 
     override fun episodeFromElement(element: Element): SEpisode {
         val episode = SEpisode.create()
         val title = element.text()
-        episode.episode_number = title.substringAfter("Capitulo ").toFloatOrNull() ?: 0F
+        val number = EPISODE_SUFFIX_REGEX.find(element.attr("href"))?.groupValues?.get(1)
+        episode.episode_number = number?.toFloatOrNull() ?: 0F
         episode.name = title.replace("- ", "")
         episode.setUrlWithoutDomain(element.attr("href").toHttpUrl().encodedPath)
         return episode
@@ -303,33 +367,30 @@ class Latanime :
                 val url = runCatching {
                     String(Base64.decode(videoElement.attr("data-player"), Base64.DEFAULT))
                 }.getOrNull() ?: return@mapNotNull null
+                // Mega needs its own decryption, and Byse only plays on its own page
+                if ("mega.nz" in url || "byse" in url) return@mapNotNull null
                 val matched = conventions.firstOrNull { (_, names) -> names.any { it.lowercase() in url.lowercase() || it.lowercase() in serverTitle.lowercase() } }?.first
                 Triple(matched, serverTitle, url)
             }
-            .partition { it.first != null }
-            .let { (matched, unmatched) ->
-                val extractors = matched.parallelCatchingFlatMapBlocking { (matched, serverTitle, url) ->
-                    val prefix = "$serverTitle - "
-                    when (matched) {
-                        "voe" -> voeExtractor.videosFromUrl(url, "$prefix ")
-                        "okru" -> okruExtractor.videosFromUrl(url, prefix)
-                        "filemoon" -> filemoonExtractor.videosFromUrl(url, prefix = "$prefix Filemoon:")
-                        "mp4upload" -> mp4uploadExtractor.videosFromUrl(url, headers, prefix = "$prefix ")
-                        "uqload" -> uqloadExtractor.videosFromUrl(url, prefix)
-                        "doodstream" -> doodExtractor.videosFromUrl(url, "$prefix DoodStream")
-                        "yourupload" -> yourUploadExtractor.videoFromUrl(url, headers = headers, prefix = "$prefix ")
-                        "streamwish" -> streamWishExtractor.videosFromUrl(url, videoNameGen = { "$prefix StreamWish:$it" })
-                        "vidguard" -> vidGuardExtractor.videosFromUrl(url, prefix = "$prefix ")
-                        "mixdrop" -> mixDropExtractor.videosFromUrl(url, prefix = prefix)
-                        else -> emptyList()
-                    }
+            // Hosts without an extractor go last
+            .sortedBy { it.first == null }
+            .parallelCatchingFlatMapBlocking { (matched, serverTitle, url) ->
+                val prefix = "$serverTitle - "
+                when (matched) {
+                    "voe" -> voeExtractor.videosFromUrl(url, prefix)
+                    "okru" -> okruExtractor.videosFromUrl(url, prefix)
+                    "filemoon" -> filemoonExtractor.videosFromUrl(url, prefix = "${prefix}Filemoon:")
+                    "mp4upload" -> mp4uploadExtractor.videosFromUrl(url, headers, prefix = prefix)
+                    "uqload" -> uqloadExtractor.videosFromUrl(url, prefix)
+                    "doodstream" -> doodExtractor.videosFromUrl(url, "${prefix}DoodStream")
+                    "yourupload" -> yourUploadExtractor.videoFromUrl(url, headers = headers, prefix = prefix)
+                    "streamwish" -> streamWishExtractor.videosFromUrl(url, videoNameGen = { "${prefix}StreamWish:$it" })
+                    "vidguard" -> vidGuardExtractor.videosFromUrl(url, prefix = prefix)
+                    "mixdrop" -> mixDropExtractor.videosFromUrl(url, prefix = prefix)
+                    else -> universalExtractor.videosFromUrl(url, headers, prefix = serverTitle)
                 }
-                val universal = unmatched.catchingFlatMapBlocking { (_, serverTitle, url) ->
-                    val prefix = "$serverTitle - "
-                    universalExtractor.videosFromUrl(url, headers, prefix = "$prefix ")
-                }
-                extractors + universal
             }
+            .ifEmpty { throw Exception("Ningún servidor compatible respondió para este episodio") }
     }
 
     private val conventions = listOf(
@@ -338,7 +399,7 @@ class Latanime :
         "filemoon" to listOf("filemoon", "moonplayer", "moviesm4u", "files.im"),
         "mp4upload" to listOf("mp4upload", "mp4"),
         "uqload" to listOf("uqload"),
-        "doodstream" to listOf("doodstream", "dood.", "ds2play", "doods.", "ds2video", "dooood", "d000d", "d0000d"),
+        "doodstream" to listOf("doodstream", "dood.", "ds2play", "doods.", "ds2video", "dooood", "d000d", "d0000d", "dsvplay", "playmogo", "myvidplay", "vidply", "doply"),
         "yourupload" to listOf("yourupload", "upload"),
         "streamwish" to listOf("wishembed", "streamwish", "strwish", "wish", "Kswplayer", "Swhoi", "Multimovies", "Uqloads", "neko-stream", "swdyu", "iplayerhls", "streamgg"),
         "vidguard" to listOf("vembed", "guard", "listeamed", "bembed", "vgfplay"),
@@ -352,6 +413,10 @@ class Latanime :
     override fun videoUrlParse(document: Document) = throw UnsupportedOperationException()
 
     // ============================= Utilities ==============================
+
+    // Below the first images "src" is a placeholder, the real address is in "data-src"
+    private fun Element.imageUrl(): String? = selectFirst("img")
+        ?.let { it.attr("abs:data-src").ifEmpty { it.attr("abs:src") } }
 
     override fun List<Video>.sort(): List<Video> {
         val quality = preferences.getString("preferred_quality", "1080")!!
@@ -378,5 +443,10 @@ class Latanime :
             }
         }
         screen.addPreference(videoQualityPref)
+    }
+
+    companion object {
+        private val EPISODE_SUFFIX_REGEX = Regex("""-episodio-(\d+(?:\.\d+)?)$""")
+        private val EPISODE_PREFIX_REGEX = Regex("""^Episodio\s+[\d.]+\s*-\s*""")
     }
 }
