@@ -8,13 +8,16 @@ import keiyoushi.utils.commonEmptyHeaders
 import keiyoushi.utils.parallelCatchingFlatMap
 import keiyoushi.utils.useAsJsoup
 import okhttp3.Headers
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 
 class VidMolyExtractor(private val client: OkHttpClient, headers: Headers = commonEmptyHeaders) {
 
     companion object {
         const val BASE_URL = "https://vidmoly.biz"
-        private val hostRegex by lazy { Regex("""^https?://(?:www\.)?[^/]+/""") }
+
+        // Mirrors with a name of their own answer on their own host
+        private val hostRegex by lazy { Regex("""^https?://(?:www\.)?vidmoly\.[^/]+/""") }
 
         private val sourcesRegex by lazy { Regex("""sources\s*:\s*(.+?]),""") }
         private val urlsRegex by lazy { Regex("""file\s*:\s*["'](.+?)["']""") }
@@ -22,10 +25,7 @@ class VidMolyExtractor(private val client: OkHttpClient, headers: Headers = comm
 
     private val playlistUtils by lazy { PlaylistUtils(client) }
 
-    private val headers: Headers = headers.newBuilder()
-        .set("Origin", BASE_URL)
-        .set("Referer", "$BASE_URL/")
-        .build()
+    private val baseHeaders = headers
 
     suspend fun videosFromUrl(iframeUrl: String, prefix: String = ""): List<Video> {
         val fixedUrl = if (iframeUrl.startsWith(BASE_URL, true)) {
@@ -33,6 +33,12 @@ class VidMolyExtractor(private val client: OkHttpClient, headers: Headers = comm
         } else {
             iframeUrl.replaceFirst(hostRegex, "$BASE_URL/")
         }
+
+        val origin = fixedUrl.toHttpUrl().let { "${it.scheme}://${it.host}" }
+        val headers = baseHeaders.newBuilder()
+            .set("Origin", origin)
+            .set("Referer", "$origin/")
+            .build()
 
         val document = client.newCall(
             GET(fixedUrl, headers),
