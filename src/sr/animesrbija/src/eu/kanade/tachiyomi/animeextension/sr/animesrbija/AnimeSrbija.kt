@@ -41,7 +41,7 @@ class AnimeSrbija : AnimeHttpSource() {
     override fun popularAnimeParse(response: Response): AnimesPage {
         val data = findQueryData(response.body.string()) { key ->
             key.size == 3 && key[0].stringOrNull() == "anime" && key[1].stringOrNull() == "list"
-        }?.jsonObject ?: return AnimesPage(emptyList(), false)
+        }?.jsonObject ?: error("Failed to parse the anime list")
 
         val items = data["items"]?.jsonArray ?: JsonArray(emptyList())
         val animes = items.map { parseAnime(it.jsonObject) }
@@ -55,7 +55,7 @@ class AnimeSrbija : AnimeHttpSource() {
     override fun episodeListParse(response: Response): List<SEpisode> {
         val episodes = findQueryData(response.body.string()) { key ->
             key.size == 2 && key[0].stringOrNull() == "episodes"
-        }?.jsonArray ?: return emptyList()
+        }?.jsonArray ?: error("Failed to parse the episode list")
 
         return episodes.map {
             val obj = it.jsonObject
@@ -67,18 +67,20 @@ class AnimeSrbija : AnimeHttpSource() {
                 episode_number = number.toFloat()
                 if (obj["filler"]?.jsonPrimitive?.booleanOrNull == true) scanlator = "filler"
             }
-        }
+        }.sortedByDescending { it.episode_number }
     }
 
     // ============================ Video Links =============================
     override fun videoListParse(response: Response): List<Video> {
         val data = findQueryData(response.body.string()) { key ->
             key.size == 3 && key[0].stringOrNull() == "episodes" && key[1].stringOrNull() != "latest"
-        }?.jsonObject ?: return emptyList()
+        }?.jsonObject ?: error("Failed to parse the episode")
 
         val players = data["players"]?.jsonArray ?: JsonArray(emptyList())
         val links = players.mapNotNull { it.jsonObject["url"]?.jsonPrimitive?.contentOrNull }
+        if (links.isEmpty()) throw Exception("Ova epizoda još nema plejer")
         return links.flatMap(::getVideosFromURL)
+            .ifEmpty { throw Exception("Nijedan plejer ove epizode nije podržan, otvorite je u WebView-u") }
     }
 
     private fun getVideosFromURL(url: String): List<Video> {
@@ -98,7 +100,8 @@ class AnimeSrbija : AnimeHttpSource() {
 
     // =========================== Anime Details ============================
     override fun animeDetailsParse(response: Response): SAnime {
-        val anime = findQueryData(response.body.string()) { key ->
+        val html = response.body.string()
+        val anime = findQueryData(html) { key ->
             key.size == 3 && key[0].stringOrNull() == "anime" && key[1].stringOrNull() == "details"
         }?.jsonObject ?: error("Failed to parse anime details")
 
@@ -119,10 +122,9 @@ class AnimeSrbija : AnimeHttpSource() {
                 anime["season"]?.jsonPrimitive?.contentOrNull?.let { append("Sezona: $it\n") }
                 anime["aired"]?.jsonPrimitive?.contentOrNull?.let { append("Datum: $it\n") }
                 anime["subtitle"]?.jsonPrimitive?.contentOrNull?.let { append("Alternativni naziv: $it\n") }
-                // "desc" is streamed separately as a React reference (e.g. "$1a") on most pages,
-                // so only use it when it was actually inlined as plain text.
+                // Longer texts are streamed separately and only referenced here (e.g. "$1a").
                 anime["desc"]?.jsonPrimitive?.contentOrNull
-                    ?.takeUnless { it.startsWith("$") }
+                    ?.let { if (it.startsWith("$")) findStreamedText(html, it.drop(1)) else it }
                     ?.let { append("\n\n$it") }
             }
         }
@@ -137,11 +139,12 @@ class AnimeSrbija : AnimeHttpSource() {
         val params = AnimeSrbijaFilters.getSearchParameters(filters)
         val url = buildString {
             append("$baseUrl/filter?page=$page&sort=${params.sortby}")
-            if (query.isNotBlank()) append("&q=$query")
             params.parsedCheckboxes.forEach {
                 if (it.isNotBlank()) append("&$it")
             }
-        }
+        }.toHttpUrl().newBuilder().apply {
+            if (query.isNotBlank()) addQueryParameter("q", query)
+        }.build()
 
         return GET(url)
     }
@@ -180,7 +183,7 @@ class AnimeSrbija : AnimeHttpSource() {
     override fun latestUpdatesParse(response: Response): AnimesPage {
         val items = findQueryData(response.body.string()) { key ->
             key.size == 3 && key[0].stringOrNull() == "episodes" && key[1].stringOrNull() == "latest"
-        }?.jsonArray ?: return AnimesPage(emptyList(), false)
+        }?.jsonArray ?: error("Failed to parse the latest episodes")
 
         val animes = items.mapNotNull { it.jsonObject["anime"]?.jsonObject }.map(::parseAnime)
         return AnimesPage(animes, false)
@@ -199,9 +202,7 @@ class AnimeSrbija : AnimeHttpSource() {
      * and returns its cached `data`.
      */
     private fun findQueryData(html: String, matches: (List<JsonElement>) -> Boolean): JsonElement? {
-        for (match in NEXT_F_REGEX.findAll(html)) {
-            val decoded = runCatching { json.decodeFromString<String>("\"${match.groupValues[1]}\"") }
-                .getOrNull() ?: continue
+        for (decoded in decodeChunks(html)) {
             if ("\"initialData\"" !in decoded) continue
 
             for (line in decoded.split("\n")) {
@@ -210,8 +211,7 @@ class AnimeSrbija : AnimeHttpSource() {
                 if (sep < 0) continue
 
                 val entry = runCatching { json.parseToJsonElement(line.substring(sep + 1)) }.getOrNull()
-                val initialData = entry?.jsonArray?.getOrNull(3)
-                    ?.jsonObject?.get("initialData")?.jsonObject ?: continue
+                val initialData = entry?.findInitialData() ?: continue
 
                 for (queryEntry in initialData.values) {
                     val queryKey = queryEntry.jsonObject["queryKey"]?.jsonArray ?: continue
@@ -220,6 +220,25 @@ class AnimeSrbija : AnimeHttpSource() {
             }
         }
         return null
+    }
+
+    private fun decodeChunks(html: String): Sequence<String> = NEXT_F_REGEX.findAll(html).mapNotNull { match ->
+        runCatching { json.decodeFromString<String>("\"${match.groupValues[1]}\"") }.getOrNull()
+    }
+
+    /** A text entry of the stream looks like `1a:T4f2,<text>`, with the length of the text in hexadecimal bytes. */
+    private fun findStreamedText(html: String, id: String): String? {
+        val stream = decodeChunks(html).joinToString("")
+        val header = Regex("(?<![0-9a-f])${Regex.escape(id)}:T([0-9a-f]+),").find(stream) ?: return null
+        val text = stream.substring(header.range.last + 1).toByteArray()
+        return String(text, 0, minOf(header.groupValues[1].toInt(16), text.size))
+    }
+
+    // The episode page wraps the element holding the cache in one more array than the other pages.
+    private fun JsonElement.findInitialData(): JsonObject? = when (this) {
+        is JsonObject -> get("initialData") as? JsonObject
+        is JsonArray -> firstNotNullOfOrNull { it.findInitialData() }
+        else -> null
     }
 
     private fun JsonElement.stringOrNull(): String? = (this as? JsonPrimitive)?.contentOrNull
