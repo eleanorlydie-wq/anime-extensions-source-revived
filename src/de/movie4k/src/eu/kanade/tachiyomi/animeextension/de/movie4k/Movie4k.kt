@@ -5,6 +5,8 @@ import androidx.preference.MultiSelectListPreference
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
 import aniyomi.lib.streamtapeextractor.StreamTapeExtractor
+import aniyomi.lib.streamwishextractor.StreamWishExtractor
+import aniyomi.lib.vidaraextractor.VidaraExtractor
 import aniyomi.lib.voeextractor.VoeExtractor
 import eu.kanade.tachiyomi.animeextension.de.movie4k.extractors.StreamZExtractor
 import eu.kanade.tachiyomi.animeextension.de.movie4k.extractors.VidozaExtractor
@@ -17,14 +19,17 @@ import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
 import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.parallelCatchingFlatMapBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.float
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Headers
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.Response
 
@@ -36,7 +41,8 @@ class Movie4k :
 
     override val baseUrl = "https://movie4k.stream"
 
-    private val apiUrl = "https://api.movie4k.stream"
+    // The site serves its API from its own address
+    private val apiUrl = baseUrl
 
     override val lang = "de"
 
@@ -70,7 +76,7 @@ class Movie4k :
             anime.title = item.jsonObject["title"]!!.jsonPrimitive.content
             val animeId = item.jsonObject["_id"]!!.jsonPrimitive.content
             anime.setUrlWithoutDomain("$apiUrl/data/watch/?_id=$animeId")
-            anime.thumbnail_url = "https://image.tmdb.org/t/p/w300" + (item.jsonObject["poster_path"]?.jsonPrimitive?.content ?: "")
+            anime.thumbnail_url = item.jsonObject.poster()
             animeList.add(anime)
         }
         return AnimesPage(animeList, hasNextPage)
@@ -130,190 +136,67 @@ class Movie4k :
     }
 
     private fun videosFromElement(response: Response, limit: Int?): List<Video> {
-        val jsonData = response.body.string()
-        val jObject = json.decodeFromString<JsonObject>(jsonData)
-        val array = jObject["streams"]!!.jsonArray
-        val videoList = mutableListOf<Video>()
-        val hosterSelection = preferences.getStringSet("hoster_selection", setOf("voe", "stape", "streamz", "vidoza"))
-        if (jObject["tv"]!!.jsonPrimitive.int == 1) {
-            for (item in array) {
-                if (limit != null && videoList.size > limit) break
-                if (item.jsonObject["e"]!!.jsonPrimitive.content == response.request.header("e").toString()) {
-                    val link = item.jsonObject["stream"]!!.jsonPrimitive.content
-                    when {
-                        link.contains("//streamtape") && hosterSelection?.contains("stape") == true -> {
-                            if (!link.contains("https:")) {
-                                val url = "https:$link"
-                                val quality = "Streamtape"
-                                val video = StreamTapeExtractor(client).videoFromUrl(url, quality)
-                                if (video != null) {
-                                    videoList.add(video)
-                                }
-                            } else {
-                                val quality = "Streamtape"
-                                val video = StreamTapeExtractor(client).videoFromUrl(link, quality)
-                                if (video != null) {
-                                    videoList.add(video)
-                                }
-                            }
-                        }
+        val jObject = json.decodeFromString<JsonObject>(response.body.string())
+        val episode = response.request.header("e").takeIf { jObject["tv"]!!.jsonPrimitive.int == 1 }
+        val hosterSelection = preferences.getStringSet("hoster_selection", HOSTER_KEYS.toSet())!!
 
-                        link.contains("//streamcrypt.net") || (link.contains("//streamz") && hosterSelection?.contains("streamz") == true) -> {
-                            if (!link.contains("https:")) {
-                                if (link.contains("//streamcrypt.net")) {
-                                    val url = "https:$link"
-                                    val zurl = client.newCall(GET(url)).execute().request.url.toString()
-                                    val quality = "StreamZ"
-                                    val video = StreamZExtractor(client).videoFromUrl(zurl, quality)
-                                    if (video != null) {
-                                        videoList.add(video)
-                                    }
-                                } else {
-                                    val url = "https:$link"
-                                    val quality = "StreamZ"
-                                    val video = StreamZExtractor(client).videoFromUrl(url, quality)
-                                    if (video != null) {
-                                        videoList.add(video)
-                                    }
-                                }
-                            } else {
-                                if (link.contains("https://streamcrypt.net")) {
-                                    val url = client.newCall(GET(link)).execute().request.url.toString()
-                                    val quality = "StreamZ"
-                                    val video = StreamZExtractor(client).videoFromUrl(url, quality)
-                                    if (video != null) {
-                                        videoList.add(video)
-                                    }
-                                } else {
-                                    val quality = "StreamZ"
-                                    val video = StreamZExtractor(client).videoFromUrl(link, quality)
-                                    if (video != null) {
-                                        videoList.add(video)
-                                    }
-                                }
-                            }
-                        }
+        // Newest links are at the end; the same file is listed under several mirror addresses
+        val links = jObject["streams"]!!.jsonArray.map { it.jsonObject }
+            .filter { episode == null || it["e"]?.jsonPrimitive?.content == episode }
+            .mapNotNull { it["stream"]?.jsonPrimitive?.content }
+            .map { if (it.startsWith("http")) it else "https:$it" }
+            .filter { hosterKey(it) in hosterSelection }
+            .asReversed()
+            .distinctBy { it.substringAfter("://").substringAfter("/").substringBefore("?") }
 
-                        link.contains("vidoza") && hosterSelection?.contains("vidoza") == true -> {
-                            if (!link.contains("https:")) {
-                                val url = "https:$link"
-                                val quality = "Vidoza"
-                                val video = VidozaExtractor(client).videoFromUrl(url, quality)
-                                if (video != null) {
-                                    videoList.add(video)
-                                }
-                            } else {
-                                val quality = "Vidoza"
-                                val video = VidozaExtractor(client).videoFromUrl(link, quality)
-                                if (video != null) {
-                                    videoList.add(video)
-                                }
-                            }
-                        }
+        if (links.isEmpty()) throw Exception("None of the selected hosts has this title")
 
-                        link.contains("//voe.sx") || link.contains("//launchreliantcleaverriver") ||
-                            link.contains("//fraudclatterflyingcar") ||
-                            link.contains("//uptodatefinishconferenceroom") ||
-                            (link.contains("//realfinanceblogcenter") && hosterSelection?.contains("voe") == true) -> {
-                            videoList.addAll(VoeExtractor(client, headers).videosFromUrl(if (link.contains("https:")) link else "https:$link"))
-                        }
-                    }
+        return links.take(limit ?: links.size).parallelCatchingFlatMapBlocking { link ->
+            when (hosterKey(link)) {
+                "stape" -> listOfNotNull(StreamTapeExtractor(client).videoFromUrl(link, "Streamtape"))
+                "voe" -> VoeExtractor(client, headers).videosFromUrl(link)
+                "vidara" -> VidaraExtractor(client, headers).videosFromUrl(link)
+                "streamruby" -> {
+                    // Only the player page has the video, and only with the address of the site
+                    val url = "https://streamruby.com/embed-" + link.substringAfterLast("/").substringBefore(".").removePrefix("embed-") + ".html"
+                    StreamWishExtractor(client, headersBuilder().set("Referer", "$baseUrl/").build())
+                        .videosFromUrl(url) { "StreamRuby - $it" }
                 }
-            }
-        } else {
-            for (item in array) {
-                if (limit != null && videoList.size > limit) break
-                val link = item.jsonObject["stream"]!!.jsonPrimitive.content
-                when {
-                    link.contains("//streamtape") && hosterSelection?.contains("stape") == true -> {
-                        if (!link.contains("https:")) {
-                            val url = "https:$link"
-                            val quality = "Streamtape"
-                            val video = StreamTapeExtractor(client).videoFromUrl(url, quality)
-                            if (video != null) {
-                                videoList.add(video)
-                            }
-                        } else {
-                            val quality = "Streamtape"
-                            val video = StreamTapeExtractor(client).videoFromUrl(link, quality)
-                            if (video != null) {
-                                videoList.add(video)
-                            }
-                        }
+                "vidoza" -> listOfNotNull(VidozaExtractor(client).videoFromUrl(link, "Vidoza"))
+                "streamz" -> {
+                    val url = if (link.contains("//streamcrypt.net")) {
+                        client.newCall(GET(link)).execute().use { it.request.url.toString() }
+                    } else {
+                        link
                     }
-
-                    link.contains("//streamcrypt.net") || (link.contains("https://streamz") && hosterSelection?.contains("streamz") == true) -> {
-                        if (!link.contains("https:")) {
-                            if (link.contains("//streamcrypt.net")) {
-                                val url = "https:$link"
-                                val zurl = client.newCall(GET(url)).execute().request.url.toString()
-                                val quality = "StreamZ"
-                                val video = StreamZExtractor(client).videoFromUrl(zurl, quality)
-                                if (video != null) {
-                                    videoList.add(video)
-                                }
-                            } else {
-                                val url = "https:$link"
-                                val quality = "StreamZ"
-                                val video = StreamZExtractor(client).videoFromUrl(url, quality)
-                                if (video != null) {
-                                    videoList.add(video)
-                                }
-                            }
-                        } else {
-                            if (link.contains("https://streamcrypt.net")) {
-                                val url = client.newCall(GET(link)).execute().request.url.toString()
-                                val quality = "StreamZ"
-                                val video = StreamZExtractor(client).videoFromUrl(url, quality)
-                                if (video != null) {
-                                    videoList.add(video)
-                                }
-                            } else {
-                                val quality = "StreamZ"
-                                val video = StreamZExtractor(client).videoFromUrl(link, quality)
-                                if (video != null) {
-                                    videoList.add(video)
-                                }
-                            }
-                        }
-                    }
-
-                    link.contains("vidoza") && hosterSelection?.contains("vidoza") == true -> {
-                        if (!link.contains("https:")) {
-                            val url = "https:$link"
-                            val quality = "Vidoza"
-                            val video = VidozaExtractor(client).videoFromUrl(url, quality)
-                            if (video != null) {
-                                videoList.add(video)
-                            }
-                        } else {
-                            val quality = "Vidoza"
-                            val video = VidozaExtractor(client).videoFromUrl(link, quality)
-                            if (video != null) {
-                                videoList.add(video)
-                            }
-                        }
-                    }
-
-                    link.contains("//voe.sx") || link.contains("//launchreliantcleaverriver") ||
-                        link.contains("//fraudclatterflyingcar") ||
-                        link.contains("//uptodatefinishconferenceroom") ||
-                        (link.contains("//realfinanceblogcenter") && hosterSelection?.contains("voe") == true) -> {
-                        videoList.addAll(VoeExtractor(client, headers).videosFromUrl(if (link.contains("https:")) link else "https:$link"))
-                    }
+                    listOfNotNull(StreamZExtractor(client).videoFromUrl(url, "StreamZ"))
                 }
+                else -> emptyList()
             }
+        }.ifEmpty { throw Exception("No player of this title works at the moment") }
+    }
+
+    private fun hosterKey(link: String): String? {
+        val host = link.substringAfter("://").substringBefore("/").lowercase()
+        return when {
+            host.startsWith("streamtape") -> "stape"
+            host.startsWith("streamz") || host.startsWith("streamcrypt") -> "streamz"
+            host.startsWith("vidara") -> "vidara"
+            host.startsWith("streamruby") -> "streamruby"
+            "vidoza" in host -> "vidoza"
+            host.startsWith("voe.") || VOE_MIRRORS.any { host.startsWith(it) } -> "voe"
+            else -> null
         }
-        return videoList.reversed()
     }
 
     override fun List<Video>.sort(): List<Video> {
         val hoster = preferences.getString("preferred_hoster", null)
+            ?.substringAfter("://")?.substringBefore(".")
         if (hoster != null) {
             val newList = mutableListOf<Video>()
             var preferred = 0
             for (video in this) {
-                if (video.quality.contains(hoster)) {
+                if (video.quality.contains(hoster, ignoreCase = true)) {
                     newList.add(preferred, video)
                     preferred++
                 } else {
@@ -327,7 +210,14 @@ class Movie4k :
 
     // Search
 
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request = GET("$apiUrl/data/browse/?lang=2&keyword=$query&year=&rating=&votes=&genre=&country=&cast=&directors=&type=&order_by=&page=$page", headers = Headers.headersOf("if-none-match", ""))
+    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request = GET(
+        "$apiUrl/data/browse/?lang=2&year=&rating=&votes=&genre=&country=&cast=&directors=&type=&order_by=&page=$page".toHttpUrl()
+            .newBuilder()
+            .addQueryParameter("keyword", query)
+            .build()
+            .toString(),
+        headers = Headers.headersOf("if-none-match", ""),
+    )
 
     override fun searchAnimeParse(response: Response): AnimesPage {
         val responseString = response.body.string()
@@ -348,21 +238,17 @@ class Movie4k :
             anime.title = item.jsonObject["title"]!!.jsonPrimitive.content
             val animeId = item.jsonObject["_id"]!!.jsonPrimitive.content
             anime.setUrlWithoutDomain("$apiUrl/data/watch/?_id=$animeId")
-            if (item.jsonObject["tv"]!!.jsonPrimitive.int == 1) {
-                anime.thumbnail_url = "https://image.tmdb.org/t/p/w300" + (
-                    item.jsonObject["poster_path_season"]?.jsonPrimitive?.content
-                        ?: ""
-                    )
-            } else {
-                anime.thumbnail_url = "https://image.tmdb.org/t/p/w300" + (
-                    item.jsonObject["poster_path"]?.jsonPrimitive?.content
-                        ?: ""
-                    )
-            }
+            anime.thumbnail_url = item.jsonObject.poster()
             animeList.add(anime)
         }
         return AnimesPage(animeList, hasNextPage)
     }
+
+    // Films have an empty season poster, some titles have no poster at all
+    private fun JsonObject.poster() = (text("poster_path_season") ?: text("poster_path"))
+        ?.let { "https://image.tmdb.org/t/p/w300$it" }
+
+    private fun JsonObject.text(key: String) = this[key]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
 
     // Details
 
@@ -378,7 +264,9 @@ class Movie4k :
         val jsonData = jsonLine ?: return anime
         val jObject = json.decodeFromString<JsonObject>(jsonData)
         anime.title = jObject.jsonObject["title"]!!.jsonPrimitive.content
-        anime.description = jObject.jsonObject["storyline"]!!.jsonPrimitive.content
+        anime.description = jObject.text("storyline") ?: jObject.text("overview")
+        anime.genre = jObject.text("genres")
+        anime.thumbnail_url = jObject.poster()
         return anime
     }
 
@@ -394,8 +282,8 @@ class Movie4k :
         val hosterPref = ListPreference(screen.context).apply {
             key = "preferred_hoster"
             title = "Standard-Hoster"
-            entries = arrayOf("Streamtape", "Voe", "StreamZ", "Vidoza")
-            entryValues = arrayOf("https://streamtape.com", "https://voe.sx", "https://streamz.ws", "https://vidoza.net")
+            entries = HOSTER_NAMES
+            entryValues = arrayOf("https://streamtape.com", "https://voe.sx", "https://streamz.ws", "https://vidoza.net", "https://vidara.to", "https://streamruby.com")
             setDefaultValue("https://streamtape.com")
             summary = "%s"
 
@@ -409,9 +297,9 @@ class Movie4k :
         val subSelection = MultiSelectListPreference(screen.context).apply {
             key = "hoster_selection"
             title = "Hoster auswählen"
-            entries = arrayOf("Streamtape", "Voe", "StreamZ", "Vidoza")
-            entryValues = arrayOf("stape", "voe", "streamz", "vidoza")
-            setDefaultValue(setOf("stape", "voe", "streamz", "vidoza"))
+            entries = HOSTER_NAMES
+            entryValues = HOSTER_KEYS
+            setDefaultValue(HOSTER_KEYS.toSet())
 
             setOnPreferenceChangeListener { _, newValue ->
                 preferences.edit().putStringSet(key, newValue as Set<String>).commit()
@@ -428,5 +316,16 @@ class Movie4k :
         screen.addPreference(hosterPref)
         screen.addPreference(subSelection)
         screen.addPreference(limitQualities)
+    }
+
+    companion object {
+        private val HOSTER_NAMES = arrayOf("Streamtape", "Voe", "StreamZ", "Vidoza", "Vidara", "StreamRuby")
+        private val HOSTER_KEYS = arrayOf("stape", "voe", "streamz", "vidoza", "vidara", "streamruby")
+        private val VOE_MIRRORS = listOf(
+            "launchreliantcleaverriver",
+            "fraudclatterflyingcar",
+            "uptodatefinishconferenceroom",
+            "realfinanceblogcenter",
+        )
     }
 }
