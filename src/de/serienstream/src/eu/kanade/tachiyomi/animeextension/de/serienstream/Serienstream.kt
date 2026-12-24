@@ -14,20 +14,19 @@ import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.ParsedAnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.util.asJsoup
 import keiyoushi.utils.getPreferencesLazy
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import keiyoushi.utils.parallelCatchingFlatMapBlocking
+import keiyoushi.utils.parallelFlatMapBlocking
+import okhttp3.CacheControl
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import okhttp3.Response
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
-import uy.kohesive.injekt.injectLazy
 
 class Serienstream :
     ParsedAnimeHttpSource(),
@@ -35,7 +34,7 @@ class Serienstream :
 
     override val name = "Serienstream"
 
-    override val baseUrl = "http://186.2.175.5"
+    override val baseUrl = "https://serienstream.to"
 
     override val lang = "de"
 
@@ -47,8 +46,6 @@ class Serienstream :
         .addInterceptor(DdosGuardInterceptor(network.client))
         .build()
 
-    private val json: Json by injectLazy()
-
     // ===== POPULAR ANIME =====
     // Site redesign (2026): cards are now `a.show-card` (no more h3 title, no
     // `div.seriesListContainer`); the title lives in the `<img alt>` and the
@@ -58,6 +55,11 @@ class Serienstream :
     override fun popularAnimeNextPageSelector(): String? = null
 
     override fun popularAnimeRequest(page: Int): Request = GET("$baseUrl/beliebte-serien")
+
+    override fun popularAnimeParse(response: Response): AnimesPage = super.popularAnimeParse(response).withoutRepeats()
+
+    // A series can be listed several times, also with links to different seasons.
+    private fun AnimesPage.withoutRepeats() = AnimesPage(animes.distinctBy { it.url.substringBefore("/staffel-") }, hasNextPage)
 
     override fun popularAnimeFromElement(element: Element): SAnime {
         val anime = SAnime.create()
@@ -78,6 +80,8 @@ class Serienstream :
 
     override fun latestUpdatesRequest(page: Int): Request = GET("$baseUrl/neue-episoden")
 
+    override fun latestUpdatesParse(response: Response): AnimesPage = super.latestUpdatesParse(response).withoutRepeats()
+
     override fun latestUpdatesFromElement(element: Element): SAnime {
         val anime = SAnime.create()
         val linkElement = element.selectFirst("td a")!!
@@ -87,40 +91,29 @@ class Serienstream :
     }
 
     // ===== SEARCH =====
-    // `/ajax/search` (POST, `keyword`) is gone -> 404 "The route ajax/search
-    // could not be found." The site's own search modal now calls
-    // `GET /api/search/suggest?term=<query>`, returning
-    // `{"shows":[{"name":...,"url":...}],"people":[...],"genres":[...]}`.
+    // The site's own search page has covers and pages; `/api/search/suggest`
+    // stops at 10 names without covers.
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
-        val url = "$baseUrl/api/search/suggest".toHttpUrl().newBuilder()
-            .addQueryParameter("term", query)
+        if (query.isBlank()) return popularAnimeRequest(page)
+
+        val url = "$baseUrl/suche".toHttpUrl().newBuilder()
+            .addQueryParameter("term", query.trim())
+            .apply { if (page > 1) addQueryParameter("page", page.toString()) }
             .build()
-        return GET(url)
-    }
-    override fun searchAnimeSelector() = throw UnsupportedOperationException()
-
-    override fun searchAnimeNextPageSelector() = throw UnsupportedOperationException()
-
-    override fun searchAnimeParse(response: Response): AnimesPage {
-        val body = response.body.string()
-        val results = json.decodeFromString<JsonObject>(body)
-        val shows = results["shows"]?.jsonArray ?: JsonArray(emptyList())
-        val animes = shows.map { animeFromSearch(it.jsonObject) }
-        return AnimesPage(animes, false)
+        return GET(url, headers)
     }
 
-    private fun animeFromSearch(result: JsonObject): SAnime {
-        val anime = SAnime.create()
-        val title = result["name"]!!.jsonPrimitive.content
-        val link = result["url"]!!.jsonPrimitive.content
-        anime.title = title
-        val thumpage = client.newCall(GET("$baseUrl$link")).execute().asJsoup()
-        anime.thumbnail_url = baseUrl + thumpage.selectFirst("div.show-cover-mobile img")!!.attr("data-src")
-        anime.url = link
-        return anime
+    // Every result is listed twice (in the "all" and in the "shows" tab).
+    override fun searchAnimeSelector() = "div.results-group[data-group=shows] a.show-cover"
+
+    override fun searchAnimeNextPageSelector() = "a.page-link[rel=next]"
+
+    override fun searchAnimeParse(response: Response): AnimesPage = when {
+        response.request.url.encodedPath.endsWith("/suche") -> super.searchAnimeParse(response)
+        else -> popularAnimeParse(response)
     }
 
-    override fun searchAnimeFromElement(element: Element) = throw UnsupportedOperationException()
+    override fun searchAnimeFromElement(element: Element) = popularAnimeFromElement(element)
 
     // ===== ANIME DETAILS =====
     override fun animeDetailsParse(document: Document): SAnime {
@@ -139,7 +132,13 @@ class Serienstream :
         document.selectFirst("li.series-group:contains(Produzent:)")?.let {
             anime.author = it.select("a").joinToString { a -> a.text() }
         }
-        anime.status = SAnime.UNKNOWN
+        anime.status = document.selectFirst("h1 + p.text-muted")?.text().orEmpty().let {
+            when {
+                ONGOING_REGEX.containsMatchIn(it) -> SAnime.ONGOING
+                COMPLETED_REGEX.containsMatchIn(it) -> SAnime.COMPLETED
+                else -> SAnime.UNKNOWN
+            }
+        }
         return anime
     }
 
@@ -154,75 +153,102 @@ class Serienstream :
 
     override fun episodeListParse(response: Response): List<SEpisode> {
         val document = response.asJsoup()
-        val episodeList = mutableListOf<SEpisode>()
-        val seasonsElements = document.select("#season-nav a[data-season-pill]")
-        seasonsElements.forEach {
-            episodeList.addAll(parseEpisodesFromSeries(it))
-        }
-        return episodeList.reversed()
+        // The series page already lists the episodes of one season.
+        val shownSeason = document.selectFirst("tr.episode-row")?.episodeUrl()?.substringBefore("/episode-")
+
+        return document.select("#season-nav a[data-season-pill]").parallelFlatMapBlocking { season ->
+            val seasonPage = when (season.attr("href")) {
+                shownSeason -> document
+                else -> client.newCall(GET(season.absUrl("href"), headers)).awaitSuccess().asJsoup()
+            }
+            seasonPage.select("tr.episode-row").map { episodeFromRow(it, season.attr("data-season-pill")) }
+        }.reversed()
     }
 
-    private fun parseEpisodesFromSeries(element: Element): List<SEpisode> {
-        val seasonNum = element.attr("data-season-pill")
-        val seasonId = element.attr("abs:href")
-        val episodesHtml = client.newCall(GET(seasonId)).execute().asJsoup()
-        val episodeElements = episodesHtml.select("tr.episode-row")
-        return episodeElements.map { episodeFromRow(it, seasonNum) }
-    }
+    private fun Element.episodeUrl() = attr("onclick").substringAfter("'").substringBefore("'")
 
     override fun episodeFromElement(element: Element): SEpisode = throw UnsupportedOperationException()
 
     private fun episodeFromRow(element: Element, seasonNum: String): SEpisode {
         val episode = SEpisode.create()
-        episode.url = element.attr("onclick").substringAfter("'").substringBefore("'")
+        episode.url = element.episodeUrl()
         val num = element.selectFirst("th.episode-number-cell")?.text()?.toFloatOrNull() ?: 0f
         episode.episode_number = num
         val title = element.selectFirst("strong.episode-title-ger")?.text().orEmpty()
-        episode.name = "Staffel $seasonNum Folge ${num.toInt()} : $title"
+            .ifEmpty { element.selectFirst("span.episode-title-eng")?.text().orEmpty() }
+        episode.name = "Staffel $seasonNum Folge ${num.toInt()}" + if (title.isEmpty()) "" else " : $title"
         return episode
     }
 
     // ===== VIDEO SOURCES =====
     override fun videoListSelector() = throw UnsupportedOperationException()
 
+    // The play links carry tokens tied to the current session, so neither the
+    // episode page nor the links may come from the cache.
+    override fun videoListRequest(episode: SEpisode): Request = GET(baseUrl + episode.url, headers, CacheControl.FORCE_NETWORK)
+
+    // `div.hosterSiteVideo ul.row li` is gone; every player is now a
+    // `button[data-play-url]` with the provider and the language as attributes.
     override fun videoListParse(response: Response): List<Video> {
+        val episodeUrl = response.request.url.toString()
         val document = response.asJsoup()
-        val redirectlink = document.select("div.hosterSiteVideo ul.row li")
-        val videoList = mutableListOf<Video>()
         val hosterSelection = preferences.getStringSet(SConstants.HOSTER_SELECTION, null)
-        redirectlink.forEach {
-            val langkey = it.attr("data-lang-key")
-            val language = getlanguage(langkey)
-            val redirectgs = baseUrl + it.selectFirst("a.watchEpisode")!!.attr("href")
-            val hoster = it.select("a h4").text()
-            if (hosterSelection != null) {
-                when {
-                    hoster.contains("VOE") && hosterSelection.contains(SConstants.NAME_VOE) -> {
-                        val url = client.newCall(GET(redirectgs)).execute().request.url.toString()
-                        videoList.addAll(VoeExtractor(client, headers).videosFromUrl(url, "($language) "))
-                    }
+            ?: SConstants.HOSTER_NAMES.toSet()
 
-                    hoster.contains("Doodstream") && hosterSelection.contains(SConstants.NAME_DOOD) -> {
-                        val quality = "Doodstream $language"
-                        val url = client.newCall(GET(redirectgs)).execute().request.url.toString()
-                        val video = DoodExtractor(client).videoFromUrl(url, quality)
-                        if (video != null) {
-                            videoList.add(video)
-                        }
-                    }
+        val buttons = document.select("button[data-play-url]")
+        if (buttons.isEmpty()) throw Exception("Für diese Folge gibt es noch keinen Player")
 
-                    hoster.contains("Streamtape") && hosterSelection.contains(SConstants.NAME_STAPE) -> {
-                        val quality = "Streamtape $language"
-                        val url = client.newCall(GET(redirectgs)).execute().request.url.toString()
-                        val video = StreamTapeExtractor(client).videoFromUrl(url, quality)
-                        if (video != null) {
-                            videoList.add(video)
-                        }
-                    }
-                }
+        val players = mutableListOf<Player>()
+        for (button in buttons) {
+            val provider = button.attr("data-provider-name")
+            val namedHoster = SConstants.HOSTER_NAMES.firstOrNull { provider.contains(it, true) }
+            if (namedHoster != null && namedHoster !in hosterSelection) continue
+
+            val url = resolvePlayUrl(button.absUrl("data-play-url"), episodeUrl) ?: continue
+            if (url.host == baseUrl.toHttpUrl().host) {
+                // The site wants its player check passed first, which only the WebView can do.
+                if (players.isNotEmpty()) break
+                throw Exception("Sicherheitsabfrage nötig: Episode in WebView öffnen, die Abfrage bestätigen und es erneut versuchen")
+            }
+
+            val hoster = namedHoster ?: hosterFromHost(url.host) ?: continue
+            if (hoster !in hosterSelection) continue
+            val language = getlanguage(button.attr("data-language-id")) ?: button.attr("data-language-label")
+            players.add(Player(hoster, language, url.toString()))
+        }
+
+        if (players.isEmpty()) throw Exception("Kein Player der ausgewählten Hoster vorhanden (siehe Einstellungen)")
+
+        return players.parallelCatchingFlatMapBlocking { (hoster, language, url) ->
+            when (hoster) {
+                SConstants.NAME_VOE -> VoeExtractor(client, headers).videosFromUrl(url, "($language) ")
+                SConstants.NAME_DOOD -> DoodExtractor(client).videosFromUrl(url, "Doodstream $language")
+                else -> StreamTapeExtractor(client).videosFromUrl(url, "Streamtape $language")
+            }
+        }.ifEmpty { throw Exception("Kein Hoster hat ein Video geliefert, bitte später erneut versuchen") }
+    }
+
+    private data class Player(val hoster: String, val language: String, val url: String)
+
+    /** The hoster a play link redirects to, the link's own address if the site holds it back, null if it was removed. */
+    private fun resolvePlayUrl(playUrl: String, episodeUrl: String): HttpUrl? {
+        val playHeaders = headers.newBuilder().set("Referer", episodeUrl).build()
+        return client.newCall(GET(playUrl, playHeaders, CacheControl.FORCE_NETWORK)).execute().use {
+            val finalUrl = it.request.url
+            when {
+                it.code == 404 || it.code == 410 -> null
+                finalUrl.host != baseUrl.toHttpUrl().host -> finalUrl
+                else -> META_REFRESH_REGEX.find(it.body.string())?.groupValues?.get(1)?.toHttpUrlOrNull() ?: finalUrl
             }
         }
-        return videoList
+    }
+
+    /** Some players are only named "Provider", so their hoster is known once the link has been followed. */
+    private fun hosterFromHost(host: String): String? = when {
+        host.contains("voe") -> SConstants.NAME_VOE
+        host.contains("dood") || host.contains("vidply") -> SConstants.NAME_DOOD
+        host.contains("streamtape") -> SConstants.NAME_STAPE
+        else -> null
     }
 
     private fun getlanguage(langkey: String): String? {
@@ -248,41 +274,15 @@ class Serienstream :
     override fun videoFromElement(element: Element): Video = throw UnsupportedOperationException()
 
     override fun List<Video>.sort(): List<Video> {
-        val hoster = preferences.getString(SConstants.PREFERRED_HOSTER, null)
+        // The preference stores the hoster's address, but the videos come from other hosts: compare names.
+        val hosterIndex = SConstants.HOSTER_URLS.indexOf(preferences.getString(SConstants.PREFERRED_HOSTER, null))
+        val hoster = SConstants.HOSTER_NAMES.getOrNull(hosterIndex)
         val subPreference = preferences.getString(SConstants.PREFERRED_LANG, "Sub")!!
-        val hosterList = mutableListOf<Video>()
-        val otherList = mutableListOf<Video>()
-        if (hoster != null) {
-            for (video in this) {
-                if (video.url.contains(hoster)) {
-                    hosterList.add(video)
-                } else {
-                    otherList.add(video)
-                }
-            }
-        } else {
-            otherList += this
-        }
-        val newList = mutableListOf<Video>()
-        var preferred = 0
-        for (video in hosterList) {
-            if (video.quality.contains(subPreference)) {
-                newList.add(preferred, video)
-                preferred++
-            } else {
-                newList.add(video)
-            }
-        }
-        for (video in otherList) {
-            if (video.quality.contains(subPreference)) {
-                newList.add(preferred, video)
-                preferred++
-            } else {
-                newList.add(video)
-            }
-        }
 
-        return newList
+        return sortedWith(
+            compareByDescending<Video> { it.quality.contains(subPreference) }
+                .thenByDescending { hoster != null && it.quality.contains(hoster, true) },
+        )
     }
 
     override fun videoUrlParse(document: Document): String = throw UnsupportedOperationException()
@@ -334,5 +334,13 @@ class Serienstream :
         screen.addPreference(subPref)
         screen.addPreference(hosterPref)
         screen.addPreference(hosterSelection)
+    }
+
+    companion object {
+        private val META_REFRESH_REGEX = Regex("""url='([^']+)'""", RegexOption.IGNORE_CASE)
+
+        // "2026 – NA" or "2002 – 2007" below the title
+        private val ONGOING_REGEX = Regex("""\d{4}\s*[-–]\s*NA\b""")
+        private val COMPLETED_REGEX = Regex("""\d{4}\s*[-–]\s*\d{4}""")
     }
 }
