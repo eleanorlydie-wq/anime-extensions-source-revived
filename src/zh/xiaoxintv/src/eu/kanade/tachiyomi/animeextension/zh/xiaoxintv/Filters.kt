@@ -106,9 +106,10 @@ internal fun Iterable<SearchBean>.toPath(): String = this.asSequence().filterNot
 private val defaultLangList =
     listOf(
         SearchLang("全部", ignore = true),
-        SearchLang("国语"),
+        SearchLang("汉语普通话"),
         SearchLang("粤语"),
         SearchLang("英语"),
+        SearchLang("日语"),
         SearchLang("其他"),
     )
 
@@ -119,26 +120,33 @@ private val regionAll = SearchRegion("全部", ignore = true)
 
 private val defaultSearchFilterConfig = mapOf(
     // anime
-    "5" to SearchFilterConfig(
-        type = listOf(typeAll, SearchType("国产动漫", 51), SearchType("日本动漫", 52)),
+    "4" to SearchFilterConfig(
+        type = listOf(
+            typeAll,
+            SearchType("国产动漫", 40),
+            SearchType("日韩动漫", 41),
+            SearchType("欧美动漫", 42),
+            SearchType("港台动漫", 43),
+            SearchType("海外动漫", 44),
+        ),
         category = listOf(
             categoryAll,
             SearchClass("热血"),
-            SearchClass("格斗"),
-            SearchClass("其他"),
+            SearchClass("奇幻"),
+            SearchClass("冒险"),
         ),
         year = listOf(yearAll),
         lang = defaultLangList,
     ),
     // movie
-    "7" to SearchFilterConfig(
+    "1" to SearchFilterConfig(
         type = listOf(typeAll),
         region = listOf(regionAll),
         year = listOf(yearAll),
         lang = defaultLangList,
     ),
     // tv
-    "6" to SearchFilterConfig(
+    "2" to SearchFilterConfig(
         type = listOf(typeAll),
         category = listOf(categoryAll),
         year = listOf(yearAll),
@@ -158,10 +166,6 @@ private val defaultSearchFilterConfig = mapOf(
         year = listOf(yearAll),
         lang = defaultLangList,
     ),
-    // short show
-    "64" to SearchFilterConfig(
-        type = listOf(typeAll),
-    ),
 )
 
 private fun findDefaultSearchFilterConfig(majorTypeId: String): SearchFilterConfig = defaultSearchFilterConfig.getOrElse(majorTypeId) {
@@ -173,12 +177,11 @@ private fun findDefaultSearchFilterConfig(majorTypeId: String): SearchFilterConf
 private fun genFilterConfigKey(majorTypeId: String): String = PREF_KEY_FILTER_CONFIG_PREFIX + "_$majorTypeId"
 
 internal val defaultMajorSearchTypeSet = arrayOf(
-    SearchType("动漫", 5),
-    SearchType("电影", 7),
-    SearchType("电视剧", 6),
+    SearchType("动漫", 4),
+    SearchType("电影", 1),
+    SearchType("电视剧", 2),
     SearchType("综艺", 3),
     SearchType("纪录片", 21),
-    SearchType("短剧", 64),
 )
 
 internal val defaultSortTypeSet =
