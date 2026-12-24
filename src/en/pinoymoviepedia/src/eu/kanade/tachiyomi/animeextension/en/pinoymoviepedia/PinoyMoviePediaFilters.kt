@@ -60,7 +60,7 @@ object PinoyMoviePediaFilters {
             Pair("Horror", "horror"),
             Pair("Digitally Restored", "digitally-restored"),
             Pair("Science Fiction", "science-fiction"),
-            Pair("Pinay Sexy Movies", "pinay-sexy-movies"),
+            Pair("Pinay Sexy Movies", "pinay-sexy-movi"),
             Pair("Crime", "crime"),
             Pair("Thriller", "thriller"),
             Pair("History", "history"),
@@ -74,7 +74,6 @@ object PinoyMoviePediaFilters {
             Pair("Concert", "concert"),
             Pair("Short Movie", "short-movie"),
             Pair("2022", "2022"),
-            Pair("Tagalog Dubbed", "tagalog-dubbed"),
         )
     }
 }
