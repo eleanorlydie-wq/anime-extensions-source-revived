@@ -36,7 +36,7 @@ class Samehadaku :
     ConfigurableAnimeSource {
     override val name: String = "Samehadaku"
 
-    override val baseUrl: String = "https://v2.samehadaku.how"
+    override val baseUrl: String = "https://samehadaku.casa"
     override val lang: String = "id"
     override val supportsLatest: Boolean = true
 
@@ -45,54 +45,30 @@ class Samehadaku :
 
     // ============================== Popular ===============================
 
-    override fun popularAnimeRequest(page: Int): Request = GET("$baseUrl/daftar-anime-2/page/$page/?order=popular")
+    override fun popularAnimeRequest(page: Int): Request = listRequest(page, "order", "popular")
 
-    override fun popularAnimeParse(response: Response): AnimesPage = getAnimeParse(response.asJsoup(), "div.relat > article")
+    override fun popularAnimeParse(response: Response): AnimesPage = getAnimeParse(response.asJsoup())
 
     // =============================== Latest ===============================
 
-    override fun latestUpdatesRequest(page: Int): Request = GET("$baseUrl/daftar-anime-2/page/$page/?order=update")
+    override fun latestUpdatesRequest(page: Int): Request = listRequest(page, "order", "update")
 
-    override fun latestUpdatesParse(response: Response): AnimesPage = getAnimeParse(response.asJsoup(), "div.relat > article")
+    override fun latestUpdatesParse(response: Response): AnimesPage = getAnimeParse(response.asJsoup())
 
     // ============================== Related ===============================
 
-    override fun relatedAnimeListParse(response: Response): List<SAnime> {
-        val document = response.asJsoup()
-        return document.select(".rand-animesu li").mapNotNull {
-            SAnime.create().apply {
-                it.selectFirst("a")?.attr("href")?.let { url -> setUrlWithoutDomain(url) } ?: return@mapNotNull null
-                title = it.selectFirst(".judul")?.text() ?: return@mapNotNull null
-                thumbnail_url = it.selectFirst("img")?.attr("src")
-            }
-        }
-    }
+    override fun relatedAnimeListParse(response: Response): List<SAnime> = response.asJsoup()
+        .select("div.recom-section article")
+        .mapNotNull { it.toSAnime() }
 
     // =============================== Search ===============================
 
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val params = SamehadakuFilters.getSearchParameters(filters)
-        val url = baseUrl.toHttpUrl().newBuilder().apply {
-            addPathSegment("daftar-anime-2")
-            if (page > 1) {
-                addPathSegment("page")
-                addPathSegment(page.toString())
-            }
-            addPathSegment("")
-            addQueryParameter("title", query)
-        }.build()
-        return GET("$url${params.filter}", headers)
+        return listRequest(page, "title", query, params.filter)
     }
 
-    override fun searchAnimeParse(response: Response): AnimesPage {
-        val doc = response.asJsoup()
-        val searchSelector = "main.site-main.relat > article"
-        return if (doc.selectFirst(searchSelector) != null) {
-            getAnimeParse(doc, searchSelector)
-        } else {
-            getAnimeParse(doc, "div.relat > article")
-        }
-    }
+    override fun searchAnimeParse(response: Response): AnimesPage = getAnimeParse(response.asJsoup())
 
     // ============================== Filters ===============================
 
@@ -100,42 +76,17 @@ class Samehadaku :
 
     override fun animeDetailsParse(response: Response): SAnime {
         val doc = response.asJsoup()
-        val detail = doc.selectFirst("div.infox > div.spe")
-
-        val extractedGenres = doc.select("div.genre-info a")
-            .mapNotNull { it.text().takeIf(String::isNotBlank) }
-            .joinToString().takeIf(String::isNotBlank)
-            ?: detail?.selectFirst("span:has(b:contains(Genre))")?.let { genres: Element ->
-                genres.select("a")
-                    .mapNotNull { it.text().takeIf(String::isNotBlank) }
-                    .joinToString().takeIf(String::isNotBlank)
-                    ?: genres.text().substringAfter(":").trim()
-            }
+        val card = doc.selectFirst("div.card:has(div.entry-content-single)")
 
         return SAnime.create().apply {
-            author = detail?.getInfo("Studio") ?: ""
-            status = detail?.let { parseStatus(it.getInfo("Status")) } ?: SAnime.UNKNOWN
-
-            (
-                doc.selectFirst("h3.anim-detail")?.text()?.split("Detail Anime")?.getOrNull(1)
-                    ?: doc.selectFirst("h2.entry-title[itemprop='partOfSeries']")?.text()?.removeSurrounding("Sinopsis Anime", "Indo")
-                    ?: doc.selectFirst("h1.entry-title")?.text()?.removeSuffix("Sub Indo")
-                )
-                ?.trim()?.let { title = it }
-
-            (
-                doc.selectFirst("div.infoanime.widget_senction > div.thumb > img")?.attr("src")
-                    ?: doc.selectFirst("div.episodeinf > div.infoanime > div.areainfo > div.thumb > img")?.attr("src")
-                )
-                .let { thumbnail_url = it }
-
-            (
-                doc.selectFirst("div.entry-content.entry-content-single > p")?.text()
-                    ?: doc.selectFirst("div.desc > div.entry-content.entry-content-single")?.text()
-                )
-                .let { description = it }
-
-            extractedGenres?.let { genre = it }
+            author = doc.getInfo("Studio") ?: ""
+            status = parseStatus(doc.getInfo("Status"))
+            doc.selectFirst("h1[itemprop=headline]")?.text()?.removeSuffix("Sub Indo")?.trim()?.let { title = it }
+            thumbnail_url = card?.selectFirst("img")?.attr("src")
+            description = card?.selectFirst("div.entry-content-single")?.text()
+            genre = card?.select("a[href*=/genre/]")
+                ?.joinToString { it.text() }
+                ?.takeIf(String::isNotBlank)
         }
     }
 
@@ -143,14 +94,15 @@ class Samehadaku :
 
     override fun episodeListParse(response: Response): List<SEpisode> {
         val doc = response.asJsoup()
-        return doc.select("div.lstepsiode > ul > li")
+        return doc.select("div.card div:has(> div > h4 > a)")
             .mapNotNull {
-                val episode = it.selectFirst("span.eps > a") ?: return@mapNotNull null
+                val episode = it.selectFirst("h4 > a") ?: return@mapNotNull null
                 SEpisode.create().apply {
                     setUrlWithoutDomain(episode.attr("href"))
-                    episode_number = episode.text().trim().toFloatOrNull() ?: 1F
-                    name = it.selectFirst("span.lchx > a")?.text() ?: return@mapNotNull null
-                    date_upload = it.selectFirst("span.date")?.text()
+                    // The last episode is numbered like "12 END"
+                    episode_number = it.selectFirst("a")?.text()?.trim()?.substringBefore(" ")?.toFloatOrNull() ?: 1F
+                    name = episode.text()
+                    date_upload = it.selectFirst("h4 + span")?.text()
                         ?.let { date -> DATE_FORMATTER.tryParse(date) }
                         ?: 0L
                 }
@@ -170,31 +122,46 @@ class Samehadaku :
             .parallelCatchingFlatMapBlocking {
                 getVideosFromEmbed(it.first, it.second)
             }
+            .ifEmpty { throw Exception("Tidak ada server yang berfungsi untuk episode ini") }
     }
 
     // ============================= Utilities ==============================
 
     override fun List<Video>.sort(): List<Video> {
         val quality = preferences.getString(PREF_QUALITY_KEY, PREF_QUALITY_DEFAULT)!!
-        return sortedWith(compareByDescending { it.quality.contains(quality) })
+        return sortedWith(
+            compareByDescending<Video> { it.quality.contains(quality) }
+                .thenByDescending { qualityRegex.find(it.quality)?.groupValues?.get(1)?.toIntOrNull() ?: 0 },
+        )
     }
 
-    private fun Element.getInfo(info: String, cut: Boolean = true): String? = selectFirst("span:has(b:contains($info))")?.text()
-        ?.let {
-            when {
-                cut -> it.substringAfter(" ")
-                else -> it
-            }.trim()
-        }
+    private fun Element.getInfo(info: String): String? = selectFirst("div.card span:matchesOwn(^$info$) + span")?.text()
 
-    private fun getAnimeParse(document: Document, query: String): AnimesPage {
-        val animes = document.select(query).mapNotNull { elm ->
-            SAnime.create().apply {
-                elm.selectFirst("div > a")?.attr("href")?.let { setUrlWithoutDomain(it) } ?: return@mapNotNull null
-                title = elm.selectFirst("div.title > h2")?.text() ?: return@mapNotNull null
-                elm.selectFirst("div.content-thumb > img")?.attr("src")?.let { thumbnail_url = it }
+    private fun listRequest(page: Int, key: String, value: String, extraQuery: String = ""): Request {
+        val url = baseUrl.toHttpUrl().newBuilder().apply {
+            addPathSegment("daftar-anime-2")
+            if (page > 1) {
+                addPathSegment("page")
+                addPathSegment(page.toString())
             }
+            addPathSegment("")
+            addQueryParameter(key, value)
+        }.build()
+        return GET("$url$extraQuery", headers)
+    }
+
+    private fun Element.toSAnime(): SAnime? {
+        val link = selectFirst("div > a")?.attr("href") ?: return null
+        val name = selectFirst("div.title > h2")?.text() ?: return null
+        return SAnime.create().apply {
+            setUrlWithoutDomain(link)
+            title = name
+            thumbnail_url = selectFirst("div.content-thumb > img")?.attr("src")
         }
+    }
+
+    private fun getAnimeParse(document: Document): AnimesPage {
+        val animes = document.select("div.relat article").mapNotNull { it.toSAnime() }
         val hasNextPage = try {
             val pagination = document.selectFirst("div.pagination")!!
             val totalPage = pagination.selectFirst("span:nth-child(1)")!!.text().split(" ").last()
@@ -213,6 +180,9 @@ class Samehadaku :
     }
 
     private suspend fun getEmbedLinks(url: String, element: Element): Pair<String, String> {
+        val server = element.selectFirst("span")?.text() ?: ""
+        srcRegex.find(element.attr("data-embed"))?.let { return Pair(server, it.groupValues[1]) }
+
         val form = FormBody.Builder().apply {
             add("action", "player_ajax")
             add("post", element.attr("data-post"))
@@ -229,7 +199,6 @@ class Samehadaku :
             .bodyString()
             .let {
                 val link = srcRegex.find(it)?.groupValues[1]?.takeIf(String::isNotBlank)!!
-                val server = element.selectFirst("span")?.text() ?: ""
                 Pair(server, link)
             }
     }
@@ -253,7 +222,10 @@ class Samehadaku :
                 val json = JSONObject(dataPage)
                 val props = json.getJSONObject("props")
                 val videoUrl = props.getString("url")
-                listOf(Video(videoUrl, server, videoUrl, videoHeaders))
+                // "VIP STREAMING" has no quality in its name, only the file has
+                val fileQuality = fileQualityRegex.find(videoUrl)?.value?.takeUnless { qualityRegex.containsMatchIn(server) }
+                val label = listOfNotNull(server, fileQuality).joinToString(" ")
+                listOf(Video(videoUrl, label, videoUrl, videoHeaders))
             }
 
             "krakenfiles" in link -> {
@@ -263,8 +235,8 @@ class Samehadaku :
                 listOf(Video(videoUrl, server, videoUrl, videoHeaders))
             }
 
-            // Blogger — now delegates entirely to BloggerExtractor
-            "blogger" in link -> bloggerExtractor.videosFromUrl(link, headers, server)
+            // Blogger tells the real quality, which can differ from the one in the server name
+            "blogger" in link -> bloggerExtractor.videosFromUrl(link, headers, server.substringBeforeLast(" "))
 
             else -> {
                 val doc = client.newCall(GET(link, videoHeaders)).awaitSuccess().useAsJsoup()
@@ -291,7 +263,7 @@ class Samehadaku :
 
     companion object {
         private val DATE_FORMATTER by lazy {
-            SimpleDateFormat("d MMMM yyyy", Locale("id", "ID"))
+            SimpleDateFormat("d MMMM yyyy", Locale.ENGLISH)
         }
         private const val USER_AGENT = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
@@ -300,6 +272,8 @@ class Samehadaku :
         private const val PREF_QUALITY_DEFAULT = "720p"
         private val PREF_QUALITY_ENTRIES = arrayOf("1080p", "720p", "480p", "360p")
 
+        private val qualityRegex by lazy { Regex("""(\d+)p""") }
+        private val fileQualityRegex by lazy { Regex("""(?:360|480|720|1080)p""") }
         private val srcRegex by lazy { Regex("""src\s*=\s*["']([^"']+)["']""") }
     }
 }
