@@ -170,8 +170,11 @@ jobs:
         run: |
           cd PR
           python ./.github/scripts/move-built-apks.py
-          INSPECTOR_LINK="$(curl -s "https://api.github.com/repos/eleanorlydie-wq/aniyomi-extensions-inspector/releases/latest" | jq -r '.assets[0].browser_download_url')"
-          curl -L "$INSPECTOR_LINK" -o ./Inspector.jar
+          # Fixed version and checksum: the "latest release" lookup goes through the GitHub API,
+          # which refuses anonymous requests from busy runner addresses.
+          curl -fsSL --retry 5 --retry-all-errors -o ./Inspector.jar \
+            "https://github.com/eleanorlydie-wq/aniyomi-extensions-inspector/releases/download/v1.5.0.1-autocomplete/Aniyomi.Extensions.Inspector-v1.4.10-r799.jar"
+          echo "6caa3b2a8f60168065b497432d5bcd4e347a4dc47b82d4abefb5780f9b5ec607  Inspector.jar" | sha256sum -c -
           java -jar ./Inspector.jar "repo/apk" "output.json" "tmp"
           python ./.github/scripts/create-repo.py
 
