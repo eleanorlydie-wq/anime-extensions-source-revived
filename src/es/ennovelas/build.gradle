@@ -1,7 +1,14 @@
 ext {
-    extName = 'EnNovelas (Dead)'
+    extName = 'EnNovelas'
     extClass = '.EnNovelas'
-    extVersionCode = 28
+    extVersionCode = 29
 }
 
 apply plugin: "kei.plugins.extension.legacy"
+
+dependencies {
+    implementation(project(':lib:playlistutils'))
+    implementation(project(':lib:unpacker'))
+    implementation(project(':lib:uqloadextractor'))
+    implementation(project(':lib:vkextractor'))
+}
