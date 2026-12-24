@@ -23,9 +23,9 @@ import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.awaitSuccess
 import keiyoushi.utils.applicationContext
 import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonBody
 import kotlinx.serialization.json.Json
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.Response
 import uy.kohesive.injekt.injectLazy
@@ -136,7 +136,7 @@ class Torrentio :
                 SAnime.create().apply {
                     url = "${content.externalIds?.imdbId ?: ""},${if (node.objectType == "SHOW") "series" else node.objectType ?: ""},${content.fullPath ?: ""}"
                     title = content.title ?: ""
-                    thumbnail_url = "https://images.justwatch.com${content.posterUrl?.replace("{profile}", "s276")?.replace("{format}", "webp")}"
+                    thumbnail_url = content.posterUrl.posterUrl("s276")
                     description = content.shortDescription ?: ""
                     val genresList = content.genres?.mapNotNull { it.translation }.orEmpty()
                     genre = genresList.joinToString()
@@ -151,6 +151,8 @@ class Torrentio :
 
         return AnimesPage(metaList, hasNextPage)
     }
+
+    private fun String?.posterUrl(profile: String): String? = this?.let { "https://images.justwatch.com" + it.replace("{profile}", profile).replace("{format}", "webp") }
 
     // ============================== Popular ===============================
     override fun popularAnimeRequest(page: Int): Request {
@@ -193,29 +195,12 @@ class Torrentio :
 
     // =============================== Search ===============================
     override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
-        if (query.startsWith("https://")) {
-            val url = query.toHttpUrl()
-            if (url.host != baseUrl.toHttpUrl().host) {
-                throw Exception("Unsupported url")
-            }
-            val id = url.pathSegments.getOrNull(1)
-                ?: throw Exception("Unsupported url")
-            return getSearchAnime(page, "${PREFIX_SEARCH}$id", filters)
-        }
-
-        if (query.startsWith(PREFIX_SEARCH)) {
-            val id = query.removePrefix(PREFIX_SEARCH)
-            return client.newCall(GET("$baseUrl/anime/$id"))
-                .awaitSuccess()
-                .use(::searchAnimeByIdParse)
+        // The site has no title pages, so a link carries nothing to look up
+        if (query.startsWith("https://") || query.startsWith(PREFIX_SEARCH)) {
+            throw Exception("Titles cannot be opened by link or id, search by name")
         }
 
         return super.getSearchAnime(page, query, filters)
-    }
-
-    private fun searchAnimeByIdParse(response: Response): AnimesPage {
-        val details = animeDetailsParse(response)
-        return AnimesPage(listOf(details), false)
     }
 
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
@@ -249,6 +234,8 @@ class Torrentio :
     override fun searchAnimeParse(response: Response) = popularAnimeParse(response)
 
     // =========================== Anime Details ============================
+
+    override fun getAnimeUrl(anime: SAnime): String = "https://www.justwatch.com" + anime.url.substringAfterLast(",")
 
     override fun animeDetailsParse(response: Response): SAnime = throw UnsupportedOperationException()
 
@@ -293,14 +280,14 @@ class Torrentio :
             }
         """.trimIndent()
 
-        val content = runCatching {
-            json.decodeFromString<GetUrlTitleDetailsResponse>(client.newCall(makeGraphQLRequest(query, variables)).execute().body.string())
-        }.getOrNull()?.data?.urlV2?.node?.content
+        val content = client.newCall(makeGraphQLRequest(query, variables)).awaitSuccess()
+            .parseAs<GetUrlTitleDetailsResponse>(json).data?.urlV2?.node?.content
+            ?: throw Exception("JustWatch has no details for this title in the chosen country")
 
-        anime.title = content?.title ?: ""
-        anime.thumbnail_url = "https://images.justwatch.com${content?.posterUrl?.replace("{profile}", "s718")?.replace("{format}", "webp")}"
-        anime.description = content?.shortDescription ?: ""
-        val genresList = content?.genres?.mapNotNull { it.translation }.orEmpty()
+        content.title?.let { anime.title = it }
+        anime.thumbnail_url = content.posterUrl.posterUrl("s718")
+        anime.description = content.shortDescription ?: ""
+        val genresList = content.genres?.mapNotNull { it.translation }.orEmpty()
         anime.genre = genresList.joinToString()
 
         return anime
@@ -329,7 +316,8 @@ class Torrentio :
                     }
                     ?.map { video ->
                         SEpisode.create().apply {
-                            episode_number = "${video.season}.${video.number}".toFloat()
+                            // Three digits, otherwise episodes 1 and 10 of a season share a number
+                            episode_number = (video.season ?: 0) + (video.number ?: 0) / 1000F
                             url = "/stream/series/${video.id}.json"
                             date_upload = video.released?.let { parseDate(it) } ?: 0L
                             name = "S${video.season.toString().trim()}:E${video.number} - ${video.title}"
@@ -396,7 +384,7 @@ class Torrentio :
                             ).show()
                         }
                     }
-                    throw UnsupportedOperationException()
+                    throw Exception("Debrid token missing, enter it in the extension settings")
                 }
 
                 !token.isNullOrBlank() && debridProvider != "none" -> append("$debridProvider=$token|")
@@ -436,7 +424,7 @@ class Torrentio :
             udp://tracker.torrent.eu.org:451/announce,
             udp://valakas.rollo.dnsabr.com:2710/announce,
             udp://www.torrent.eu.org:451/announce,
-             ${fetchTrackers().split("\n").joinToString(",")}
+             ${if (debridProvider == "none") fetchTrackers().split("\n").joinToString(",") else ""}
         """.trimIndent()
 
         return streamList.streams?.map { stream ->
@@ -448,7 +436,7 @@ class Torrentio :
                     stream.url ?: ""
                 }
             Video(urlOrHash, ((stream.name?.replace("Torrentio\n", "") ?: "") + "\n" + stream.title), urlOrHash)
-        }.orEmpty()
+        }.orEmpty().ifEmpty { throw Exception("No streams found, check the provider, language and quality settings") }
     }
 
     override fun List<Video>.sort(): List<Video> {
@@ -464,16 +452,15 @@ class Torrentio :
         )
     }
 
-    private fun fetchTrackers(): String {
-        val request = Request.Builder()
-            .url("https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt")
-            .build()
+    private var trackers: String? = null
 
-        client.newCall(request).execute().use { response ->
+    // Only adds to the built-in trackers, so a failure here must not hide the streams
+    private fun fetchTrackers(): String = trackers ?: runCatching {
+        client.newCall(GET("https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt")).execute().use { response ->
             if (!response.isSuccessful) throw Exception("Unexpected code $response")
-            return response.body.string().trim()
+            response.body.string().trim()
         }
-    }
+    }.onSuccess { trackers = it }.getOrDefault("")
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         // Debrid provider
@@ -684,6 +671,7 @@ class Torrentio :
             "EZTV",
             "RARBG",
             "1337x",
+            "EXT",
             "ThePirateBay",
             "KickassTorrents",
             "TorrentGalaxy",
@@ -692,15 +680,20 @@ class Torrentio :
             "NyaaSi",
             "TokyoTosho",
             "AniDex",
+            "nekoBT",
+            "UIndex",
+            "Knaben",
             "🇷🇺 Rutor",
             "🇷🇺 Rutracker",
             "🇵🇹 Comando",
             "🇵🇹 BluDV",
+            "🇵🇹 MicoLeaoDublado",
             "🇫🇷 Torrent9",
             "🇪🇸 MejorTorrent",
             "🇲🇽 Cinecalidad",
             "🇮🇹 ilCorsaroNero",
             "🇪🇸 Wolfmax4k",
+            "🇵🇱 BestTorrents",
         )
 
         private val PREF_PROVIDERS_VALUE = arrayOf(
@@ -708,6 +701,7 @@ class Torrentio :
             "eztv",
             "rarbg",
             "1337x",
+            "ext",
             "thepiratebay",
             "kickasstorrents",
             "torrentgalaxy",
@@ -716,15 +710,20 @@ class Torrentio :
             "nyaasi",
             "tokyotosho",
             "anidex",
+            "nekobt",
+            "uindex",
+            "knaben",
             "rutor",
             "rutracker",
             "comando",
             "bludv",
+            "micoleaodublado",
             "torrent9",
             "mejortorrent",
             "cinecalidad",
             "ilcorsaronero",
             "wolfmax4k",
+            "besttorrents",
         )
 
         private val PREF_DEFAULT_PROVIDERS_VALUE = arrayOf(
@@ -732,6 +731,7 @@ class Torrentio :
             "eztv",
             "rarbg",
             "1337x",
+            "ext",
             "thepiratebay",
             "kickasstorrents",
             "torrentgalaxy",
@@ -740,6 +740,7 @@ class Torrentio :
             "nyaasi",
             "tokyotosho",
             "anidex",
+            "nekobt",
         )
         private val PREF_PROVIDERS_DEFAULT = PREF_DEFAULT_PROVIDERS_VALUE.toSet()
 
