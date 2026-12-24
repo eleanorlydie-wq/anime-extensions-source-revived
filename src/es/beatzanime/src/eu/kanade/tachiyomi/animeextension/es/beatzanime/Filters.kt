@@ -4,6 +4,7 @@ import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 
 open class UriPartFilter(
     name: String,
+    val param: String,
     private val vals: Array<Pair<String, String>>,
     defaultValue: String? = null,
 ) : AnimeFilter.Select<String>(
@@ -16,7 +17,8 @@ open class UriPartFilter(
 
 class SourceFilter :
     UriPartFilter(
-        "Status",
+        "Fuente",
+        "fuente",
         arrayOf(
             Pair("Todos", ""),
             Pair("BDRip", "BDRip"),
@@ -27,6 +29,7 @@ class SourceFilter :
 class StatusFilter :
     UriPartFilter(
         "Estado",
+        "estado",
         arrayOf(
             Pair("Todos", ""),
             Pair("En Emision", "En Emision"),
@@ -37,6 +40,7 @@ class StatusFilter :
 class TypeFilter :
     UriPartFilter(
         "Tipo",
+        "tipo-anime",
         arrayOf(
             Pair("Todos", ""),
             Pair("Serie", "Serie"),

@@ -7,13 +7,16 @@ import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.ParsedAnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
+import keiyoushi.utils.parseAs
 import keiyoushi.utils.useAsJsoup
+import kotlinx.serialization.Serializable
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.Response
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLDecoder
-import java.text.Normalizer
 
 class BeatZAnime : ParsedAnimeHttpSource() {
 
@@ -61,87 +64,39 @@ class BeatZAnime : ParsedAnimeHttpSource() {
     override fun latestUpdatesSelector(): String = ".row > div:has(a.titulo-largo)"
 
     override fun latestUpdatesFromElement(element: Element): SAnime = SAnime.create().apply {
-        thumbnail_url = element.selectFirst("img")!!.imgAttr()
         with(element.selectFirst("a.titulo-largo")!!) {
             setUrlWithoutDomain(attr("abs:href"))
             title = text()
         }
+        // The cards show an episode still, the poster follows the address of the anime
+        val slug = url.substringAfterLast("/").removeSuffix(".html")
+        thumbnail_url = "$baseUrl/img/img-anime/$slug/$slug-port.jpg"
     }
 
     override fun latestUpdatesNextPageSelector(): String = "ul.pagination > li.active + li:not(.disabled)"
 
     // =============================== Search ===============================
 
-    // The /lista-animes/ page returns all cards in one response. Filtering is
-    // applied entirely client-side by JS via data-* attributes on each card.
-    // The server ignores any query parameters. We mirror the same logic here.
-    //
-    // To avoid relying on mutable instance fields (which would break under
-    // concurrent source calls), the filter state is encoded into the Request
-    // tag as a SearchParams data class and recovered inside searchAnimeParse().
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
-        val params = SearchParams(
-            query = query,
-            fuente = filters.filterIsInstance<SourceFilter>().firstOrNull()?.getValue() ?: "",
-            estado = filters.filterIsInstance<StatusFilter>().firstOrNull()?.getValue() ?: "",
-            tipo = filters.filterIsInstance<TypeFilter>().firstOrNull()?.getValue() ?: "",
-        )
-        return GET("$baseUrl/lista-animes/", headers).newBuilder()
-            .tag(SearchParams::class.java, params)
-            .build()
+        val url = "$baseUrl/lista-animes/".toHttpUrl().newBuilder().apply {
+            if (query.isNotBlank()) addQueryParameter("buscar", query.trim())
+            filters.filterIsInstance<UriPartFilter>().forEach { filter ->
+                filter.getValue().takeIf(String::isNotEmpty)?.let { addQueryParameter(filter.param, it) }
+            }
+            if (page > 1) addQueryParameter("pagina", page.toString())
+        }.build()
+        return GET(url, headers)
     }
 
-    override fun searchAnimeSelector(): String = "div.anime-card"
+    override fun searchAnimeSelector(): String = "div.anime-card a.anime-card-link"
 
     override fun searchAnimeFromElement(element: Element): SAnime = SAnime.create().apply {
-        val anchor = element.selectFirst("a.anime-poster-link")!!
-        setUrlWithoutDomain(anchor.attr("href"))
-        thumbnail_url = anchor.selectFirst("img.anime-poster")?.attr("abs:src")
-        title = element.selectFirst("span.overlay-title-link")?.text()
-            ?: anchor.attr("title")
+        setUrlWithoutDomain(element.attr("abs:href"))
+        thumbnail_url = element.selectFirst("img.anime-poster")?.attr("abs:src")
+        title = element.selectFirst(".anime-card-title")!!.text()
     }
 
-    /**
-     * Client-side filtering that mirrors the JS on /lista-animes/.
-     *
-     * Each div.anime-card carries:
-     *   data-name   — lowercase, accent-stripped title
-     *   data-fuente — "bdrip" or "webrip"
-     *   data-estado — "finalizado" or "en emisión"
-     *   data-tipo   — "serie" or "pelicula"
-     *
-     * Both the filter values and the data attributes are accent-normalised
-     * before comparison so that e.g. "En Emision" matches "en emisión".
-     * Filter state travels from searchAnimeRequest via the Request tag to
-     * avoid any concurrency issues with mutable instance fields.
-     */
-    override fun searchAnimeParse(response: Response): AnimesPage {
-        val params = response.request.tag(SearchParams::class.java) ?: SearchParams()
-        val document = response.useAsJsoup()
-        val query = params.query.normalizeAccents()
-        val fuente = params.fuente.normalizeAccents()
-        val estado = params.estado.normalizeAccents()
-        val tipo = params.tipo.normalizeAccents()
-
-        val animes = document.select(searchAnimeSelector()).mapNotNull { el ->
-            val matchName = query.isEmpty() ||
-                el.attr("data-name").normalizeAccents().contains(query)
-            val matchFuente = fuente.isEmpty() ||
-                el.attr("data-fuente").normalizeAccents() == fuente
-            val matchEstado = estado.isEmpty() ||
-                el.attr("data-estado").normalizeAccents() == estado
-            val matchTipo = tipo.isEmpty() ||
-                el.attr("data-tipo").normalizeAccents() == tipo
-
-            if (matchName && matchFuente && matchEstado && matchTipo) {
-                searchAnimeFromElement(el)
-            } else {
-                null
-            }
-        }
-        return AnimesPage(animes, hasNextPage = false)
-    }
-    override fun searchAnimeNextPageSelector(): String? = null
+    override fun searchAnimeNextPageSelector(): String = "a[rel=next]"
 
     // ============================== Filters ===============================
 
@@ -155,17 +110,17 @@ class BeatZAnime : ParsedAnimeHttpSource() {
 
     override fun animeDetailsParse(document: Document): SAnime = SAnime.create().apply {
         title = document.selectFirst("h1")!!.text()
-        thumbnail_url = document.selectFirst(".row > div > img")?.imgAttr()
-        genre = document.selectFirst("p.post-text span:has(b:contains(Generos))")?.ownText()
-        status = document.selectFirst("div:has(>h5:contains(Estado)) a").parseStatus()
+        thumbnail_url = document.selectFirst("div.poster-card img")?.attr("abs:src")
+        genre = document.select("nav.anime-genres a").joinToString { it.text() }
+        status = document.selectFirst("a.poster-status").parseStatus()
         description = buildString {
-            document.selectFirst("p.post-text")?.textNodes()?.let { node ->
-                append(node.joinToString("\n\n") { it.text() })
+            document.selectFirst("section.summary-scroll")?.let { summary ->
+                append(summary.textNodes().map { it.text().trim() }.filter(String::isNotEmpty).joinToString("\n\n"))
+                summary.selectFirst(".summary-meta")?.let { append("\n\n", it.text()) }
             }
-            append("\n\n")
-            document.selectFirst("p.post-text span:has(b:contains(Sinónimos))")?.let { span: Element ->
-                append("Sinónimos: ")
-                append(span.ownText())
+            append("\n")
+            document.select("div.detail-box dl > div").forEach { item ->
+                append("\n", item.selectFirst("dt")?.text(), ": ", item.selectFirst("dd")?.text())
             }
         }.trim()
     }
@@ -181,8 +136,17 @@ class BeatZAnime : ParsedAnimeHttpSource() {
     override fun episodeListSelector(): String = throw UnsupportedOperationException()
     override fun episodeFromElement(element: Element): SEpisode = throw UnsupportedOperationException()
 
+    // The anime page loads its file table from this address, as HTML inside JSON
+    override fun episodeListRequest(anime: SAnime): Request {
+        val url = "$baseUrl/pages-anime.php".toHttpUrl().newBuilder()
+            .addQueryParameter("id", anime.url)
+            .addQueryParameter("fragmento", "episodios")
+            .build()
+        return GET(url, headers)
+    }
+
     /**
-     * Parses the file table embedded in the anime page (#collapseExampled tbody tr).
+     * Parses the file table of the anime page.
      *
      * Each row has six cells:
      *   [0] display name | [1] format | [2] type label | [3] size
@@ -196,8 +160,8 @@ class BeatZAnime : ParsedAnimeHttpSource() {
      * getVideoList() can return a Video object without an extra HTTP call.
      */
     override fun episodeListParse(response: Response): List<SEpisode> {
-        val document = response.useAsJsoup()
-        val rows = document.select("#collapseExampled tbody tr")
+        val document = Jsoup.parseBodyFragment(response.parseAs<FragmentDto>().html, baseUrl)
+        val rows = document.select("table tbody tr")
         if (rows.isEmpty()) return emptyList()
 
         val episodes = mutableListOf<SEpisode>()
@@ -259,7 +223,7 @@ class BeatZAnime : ParsedAnimeHttpSource() {
      */
     override suspend fun getVideoList(episode: SEpisode): List<Video> {
         val fileUrl = episode.url
-        val qualityLabel = RESOLUTION_REGEX.find(episode.name)?.value
+        val qualityLabel = (RESOLUTION_REGEX.find(episode.name) ?: RESOLUTION_REGEX.find(fileUrl))?.value
             ?: fileUrl.substringAfterLast(".").uppercase()
 
         val videoHeaders = headersBuilder().apply {
@@ -274,33 +238,10 @@ class BeatZAnime : ParsedAnimeHttpSource() {
     override fun videoFromElement(element: Element) = throw UnsupportedOperationException()
     override fun videoUrlParse(document: Document) = throw UnsupportedOperationException()
 
-    // ============================= Utilities ==============================
-
-    private fun Element.imgAttr(): String = when {
-        hasAttr("data-lazy-src") -> attr("abs:data-lazy-src")
-        hasAttr("data-src") -> attr("abs:data-src")
-        else -> attr("abs:src")
-    }
-
-    /**
-     * Lowercases and strips combining diacritical marks so that filter values
-     * like "En Emision" match HTML data attributes like "en emisión".
-     * Mirrors the normalize() helper used by the page's own client-side JS.
-     */
-    private fun String.normalizeAccents(): String {
-        val nfd = Normalizer.normalize(this.lowercase().trim(), Normalizer.Form.NFD)
-        return nfd.replace(ACCENTS_REGEX, "")
-    }
-
     // ========================= Data classes / companion ===================
 
-    /** Carries search filter state through the Request tag to avoid mutable instance fields. */
-    private data class SearchParams(
-        val query: String = "",
-        val fuente: String = "",
-        val estado: String = "",
-        val tipo: String = "",
-    )
+    @Serializable
+    private class FragmentDto(val html: String)
 
     companion object {
         private val PLAYABLE_FORMATS = setOf("mp4", "mkv")
@@ -317,8 +258,5 @@ class BeatZAnime : ParsedAnimeHttpSource() {
         private val EPISODE_TRAILING_INT_REGEX = Regex("""(\d+)\s*$""")
 
         private val RESOLUTION_REGEX = Regex("""\d{3,4}p""", RegexOption.IGNORE_CASE)
-
-        /** Pre-compiled for reuse in normalizeAccents(); avoids per-call Regex construction. */
-        private val ACCENTS_REGEX = Regex("\\p{InCombiningDiacriticalMarks}+")
     }
 }
