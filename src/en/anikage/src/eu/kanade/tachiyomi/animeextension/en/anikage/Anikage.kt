@@ -13,6 +13,7 @@ import eu.kanade.tachiyomi.animesource.model.Track
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.network.interceptor.rateLimitHost
 import keiyoushi.utils.addListPreference
@@ -21,12 +22,12 @@ import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parallelCatchingFlatMap
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.tryParse
-import keiyoushi.utils.useAsJsoup
 import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.Response
+import org.jsoup.Jsoup
 import java.text.SimpleDateFormat
 import java.util.Locale
 import kotlin.time.Duration.Companion.seconds
@@ -122,38 +123,29 @@ class Anikage :
 
     override fun latestUpdatesParse(response: Response) = parseAnime(response)
 
+    override fun getAnimeUrl(anime: SAnime): String = "$baseUrl${anime.url}"
+
+    override fun animeDetailsRequest(anime: SAnime): Request {
+        val animeId = anime.url.removeSuffix("/").substringAfterLast("/")
+        return GET("$baseUrl/api/media/anime/$animeId", headers)
+    }
+
     override fun animeDetailsParse(response: Response): SAnime {
-        val soup = response.useAsJsoup()
-        val studioTag = soup.selectFirst("div.flex.uppercase")
-        val studioNameDiv = studioTag?.nextElementSibling()
-
-        val englishName = soup.selectFirst("h1.text-center.tracking-tighter")?.text()?.takeIf(String::isNotBlank)
-        val romajiName = soup.selectFirst("h2.text-center.line-clamp-2")?.text()?.takeIf(String::isNotBlank)
-
-        val titleName = if (preferences.titleStyle == "english") {
-            englishName ?: romajiName
-        } else {
-            romajiName ?: englishName
-        }
-
-        val authorName = studioNameDiv
-            ?.select("span.cursor-default")
-            ?.eachText()?.joinToString()
-
-        val statusName = soup.selectFirst("span.uppercase.font-semibold")?.text()
+        val details = response.parseAs<DetailsResponse>().anime
 
         return SAnime.create().apply {
-            titleName?.let { title = it }
-            author = authorName
-            update_strategy = if (statusName == "Finished") {
+            details.title.preferred()?.let { title = it }
+            thumbnail_url = details.coverImage?.best()
+            description = details.description?.let { Jsoup.parse(it.replace("\n", "")).wholeText().trim() }
+            genre = details.genres.orEmpty().joinToString()
+            author = details.studios.orEmpty()
+                .let { studios -> studios.filter { it.isAnimationStudio }.ifEmpty { studios } }
+                .joinToString { it.name }
+            status = parseStatus(details.status)
+            update_strategy = if (status == SAnime.COMPLETED) {
                 AnimeUpdateStrategy.ONLY_FETCH_ONCE
             } else {
                 AnimeUpdateStrategy.ALWAYS_UPDATE
-            }
-            status = when (statusName) {
-                "Finished" -> SAnime.COMPLETED
-                "Airing" -> SAnime.ONGOING
-                else -> SAnime.UNKNOWN
             }
         }
     }
@@ -163,8 +155,7 @@ class Anikage :
     override fun episodeListRequest(anime: SAnime): Request {
         val animeId = anime.url.removeSuffix("/").substringAfterLast("/")
         val getHeaders = headersBuilder()
-            .add("Referer", "$baseUrl${anime.url}")
-            .add("Origin", baseUrl)
+            .set("Referer", "$baseUrl${anime.url}")
             .add("Accept", "*/*")
             .add("Sec-Fetch-Site", "same-origin")
             .add("Sec-Fetch-Mode", "cors")
@@ -209,35 +200,43 @@ class Anikage :
 
     // Video Links
 
-    private fun videoListRequestUrl(episode: SEpisode, provider: String): String = "$baseUrl${episode.url}?lang=${preferences.subOrDub}&provider=$provider"
+    private fun videoListRequestUrl(episode: SEpisode, type: String, provider: String): String = "$baseUrl${episode.url}?lang=${type.lowercase()}&provider=$provider"
+
+    // The server names change often, so ask which ones this episode has.
+    // Embed servers only offer an external player page, not a stream.
+    private suspend fun getServers(episode: SEpisode): List<Server> = client.newCall(
+        GET("$baseUrl${episode.url.removeSuffix("/sources")}/servers", headers),
+    )
+        .awaitSuccess()
+        .parseAs<ServersResponse>()
+        .servers
+        .filterNot { it.embed }
 
     override suspend fun getVideoList(episode: SEpisode): List<Video> {
-        val providers = if (preferences.subOrDub == "dub") {
-            DUB_PROVIDER
-                .sortedByDescending { it.contains(preferences.dubSource) }
-                .map { "Dub" to it } +
-                SUB_PROVIDER
-                    .sortedByDescending { it.contains(preferences.subSource) }
-                    .map { "Sub" to it }
-        } else {
-            SUB_PROVIDER.sortedByDescending { it.contains(preferences.subSource) }
-                .map { "Sub" to it } +
-                DUB_PROVIDER.sortedByDescending { it.contains(preferences.dubSource) }
-                    .map { "Dub" to it }
-        }
+        val servers = getServers(episode)
+        val sub = servers.filter { "sub" in it.subTypes }
+            .sortedByDescending { it.providerId == preferences.subSource }
+            .map { "Sub" to it.providerId }
+        val dub = servers.filter { "dub" in it.subTypes }
+            .sortedByDescending { it.providerId == preferences.dubSource }
+            .map { "Dub" to it.providerId }
+        val providers = if (preferences.subOrDub == "dub") dub + sub else sub + dub
 
         val playlistUtils = PlaylistUtils(client, headers)
+        var rateLimited = false
 
-        return providers.toList().parallelCatchingFlatMap { (type, provider) ->
+        return providers.parallelCatchingFlatMap { (type, provider) ->
+            // The site answers 15 of these requests per minute, the preferred servers come first
             val episodeData = client.newCall(
-                GET(videoListRequestUrl(episode, provider), headers),
+                GET(videoListRequestUrl(episode, type, provider), headers),
             )
-                .awaitSuccess()
+                .await()
+                .also { if (it.code == 429) rateLimited = true }
                 .parseAs<EpisodeSource>()
 
-            val tracks = episodeData.subtitles.map {
-                Track(it.file, it.label)
-            }
+            val tracks = episodeData.subtitles
+                .filterNot { it.kind == "thumbnails" }
+                .map { Track("$PROXY_URL/stream/${it.file}", it.label ?: "Unknown") }
 
             episodeData.sources.parallelCatchingFlatMap { source ->
                 val videoUrl = source.episodeSourceUrl()
@@ -259,6 +258,8 @@ class Anikage :
                     ).let(::listOf)
                 }
             }
+        }.ifEmpty {
+            throw Exception(if (rateLimited) "Too many requests, try again in a minute" else "No playable server for this episode")
         }
     }
 
@@ -282,36 +283,34 @@ class Anikage :
 
     private fun parseAnime(response: Response): AnimesPage {
         val jsonData = response.parseAs<AnikageResponse>()
-        // The browse endpoint no longer reports hasNextPage explicitly; a
-        // full page is treated as a signal that more results may follow,
-        // matching the site's own client-side pagination logic.
-        val hasNextPage = jsonData.data.size >= RESULTS_PER_PAGE
 
         val animes = jsonData.data.map {
-            val id = it.slug
-            val titleFormat = preferences.titleStyle
-            val titleName = if (titleFormat == "english") {
-                it.title.english ?: it.title.romaji
-            } else {
-                it.title.romaji
-            }
-
             SAnime.create().apply {
-                setUrlWithoutDomain("/anime/info/$id")
-                thumbnail_url = it.coverImage.extraLarge
-                title = titleName
+                setUrlWithoutDomain("/anime/info/${it.slug}")
+                thumbnail_url = it.coverImage?.best()
+                title = it.title.preferred() ?: it.slug
                 description = null
-                status = when (it.status) {
-                    "FINISHED" -> SAnime.COMPLETED
-                    "RELEASING" -> SAnime.ONGOING
-                    else -> SAnime.UNKNOWN
-                }
+                status = parseStatus(it.status)
                 update_strategy = AnimeUpdateStrategy.ALWAYS_UPDATE
-                genre = it.genres.joinToString()
+                genre = it.genres.orEmpty().joinToString()
             }
         }
 
-        return AnimesPage(animes, hasNextPage)
+        return AnimesPage(animes, jsonData.hasNext)
+    }
+
+    private fun Title.preferred(): String? = if (preferences.titleStyle == "english") {
+        english ?: romaji ?: native
+    } else {
+        romaji ?: english ?: native
+    }
+
+    private fun parseStatus(status: String?): Int = when (status) {
+        "FINISHED" -> SAnime.COMPLETED
+        "RELEASING" -> SAnime.ONGOING
+        "CANCELLED" -> SAnime.CANCELLED
+        "HIATUS" -> SAnime.ON_HIATUS
+        else -> SAnime.UNKNOWN
     }
 
     private fun buildGet(url: HttpUrl): Request {
@@ -354,8 +353,8 @@ class Anikage :
         screen.addListPreference(
             key = PREF_SUB_SOURCE,
             title = "Preferred Sub Server",
-            entries = SUB_PROVIDER,
-            entryValues = SUB_PROVIDER,
+            entries = PROVIDERS,
+            entryValues = PROVIDERS,
             default = PREF_SUB_DEFAULT,
             summary = "%s",
         )
@@ -363,8 +362,8 @@ class Anikage :
         screen.addListPreference(
             key = PREF_DUB_SOURCE,
             title = "Preferred Dub Server",
-            entries = DUB_PROVIDER,
-            entryValues = DUB_PROVIDER,
+            entries = PROVIDERS,
+            entryValues = PROVIDERS,
             default = PREF_DUB_DEFAULT,
             summary = "%s",
         )
@@ -394,26 +393,20 @@ class Anikage :
         private const val PREF_ADULT_KEY = "nsfw"
         private const val PREF_ADULT_DEFAULT = false
 
-        private val SUB_PROVIDER = listOf(
-            "megg",
-            "miko",
-            "anya",
-            "verse",
-            "neko",
-        )
-        private val DUB_PROVIDER = listOf(
-            "megg",
-            "miko",
-            "anya",
-            "verse",
-            "neko",
+        // Only used for the preference lists
+        private val PROVIDERS = listOf(
+            "koto",
+            "rai",
+            "kage",
+            "kite",
+            "ken",
         )
 
         private const val PREF_SUB_SOURCE = "preferred_sub_source"
-        private const val PREF_SUB_DEFAULT = "megg"
+        private const val PREF_SUB_DEFAULT = "koto"
 
         private const val PREF_DUB_SOURCE = "preferred_dub_source"
-        private const val PREF_DUB_DEFAULT = "megg"
+        private const val PREF_DUB_DEFAULT = "koto"
 
         private const val PREF_ISSUBORDUB_SOURCE = "is_sub_or_dub"
         private const val PREF_ISSUBORDUB_DEFAULT = "sub"

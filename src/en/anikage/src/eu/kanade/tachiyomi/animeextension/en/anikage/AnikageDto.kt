@@ -1,53 +1,57 @@
 package eu.kanade.tachiyomi.animeextension.en.anikage
 
-import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
-@Serializable
-data class NextAiringEpisode(
-    val episode: Int,
-    val airingAt: Long,
-    val timeUntilAiring: Long,
-)
+const val PROXY_URL = "https://og.bakayaro.live"
 
 @Serializable
 data class CoverImage(
-    val medium: String,
-    val large: String,
-    val extraLarge: String,
-)
+    val medium: String? = null,
+    val large: String? = null,
+    val extraLarge: String? = null,
+) {
+    fun best(): String? = extraLarge ?: large ?: medium
+}
 
 @Serializable
 data class Title(
-    val romaji: String,
-    val english: String?,
+    val romaji: String? = null,
+    val english: String? = null,
+    val native: String? = null,
 )
 
 @Serializable
 data class Result(
     val slug: String,
-    @SerialName("anilistId") val aniListId: Int,
     val title: Title,
-    val coverImage: CoverImage,
-    val type: String? = null,
-    val format: String,
-    val status: String,
-    val totalEpisodes: Int? = null,
-    val currentEpisode: Int? = null,
-    val averageScore: Int? = null,
-    val genres: List<String> = emptyList(),
-    val year: Int? = null,
-    val nextAiringEpisode: NextAiringEpisode? = null,
-
+    val coverImage: CoverImage? = null,
+    val status: String? = null,
+    val genres: List<String>? = null,
 )
 
-// The browse endpoint returns a flat { count, data } page instead of the
-// old { page, perPage, total, hasNextPage, results } shape. There is no
-// explicit hasNextPage flag anymore; callers infer it from page fullness.
 @Serializable
 data class AnikageResponse(
-    val count: Int = 0,
+    val hasNext: Boolean = false,
     val data: List<Result> = emptyList(),
+)
+
+@Serializable
+data class DetailsResponse(val anime: Details)
+
+@Serializable
+data class Details(
+    val title: Title,
+    val coverImage: CoverImage? = null,
+    val description: String? = null,
+    val status: String? = null,
+    val genres: List<String>? = null,
+    val studios: List<Studio>? = null,
+)
+
+@Serializable
+data class Studio(
+    val name: String,
+    val isAnimationStudio: Boolean = false,
 )
 
 // The per-anime episode list endpoint now wraps the array in an object
@@ -70,6 +74,16 @@ data class EpisodeResult(
     val rating: Float? = null,
 )
 
+@Serializable
+data class ServersResponse(val servers: List<Server> = emptyList())
+
+@Serializable
+data class Server(
+    val providerId: String,
+    val subTypes: List<String> = emptyList(),
+    val embed: Boolean = false,
+)
+
 // "headers" is now an object (not a string) and "embeds"/"stale" are no
 // longer always present; none of these three are consumed anywhere in this
 // source, so they are dropped rather than fought with type-wise.
@@ -77,9 +91,6 @@ data class EpisodeResult(
 data class EpisodeSource(
     val sources: List<SourceData> = emptyList(),
     val subtitles: List<SubtitleData> = emptyList(),
-    val intro: TimeStamp? = null,
-    val outro: TimeStamp? = null,
-    val cached: Boolean = false,
 )
 
 @Serializable
@@ -90,7 +101,7 @@ data class SourceData(
     val type: String? = null, // softsub, only present on some providers
 ) {
     fun episodeSourceUrl(): String = listOfNotNull(
-        "https://prox.anikage.cc",
+        PROXY_URL,
         if (isM3U8 == true) "m3u8" else "stream",
         url,
     ).joinToString("/")
@@ -99,20 +110,6 @@ data class SourceData(
 @Serializable
 data class SubtitleData(
     val file: String,
-    val label: String,
-    val kind: String,
-    val default: Boolean,
-)
-
-@Serializable
-data class Embed(
-    val url: String,
-    val type: String,
-    val server: String,
-)
-
-@Serializable
-data class TimeStamp(
-    val start: Int,
-    val end: Int,
+    val label: String? = null,
+    val kind: String? = null,
 )
