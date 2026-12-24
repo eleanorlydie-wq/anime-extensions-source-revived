@@ -158,27 +158,6 @@ class CoverObject(
 )
 
 @Serializable
-class AniListEpisodeResponse(
-    val data: DataObject,
-) {
-    @Serializable
-    class DataObject(
-        @SerialName("Media") val media: MediaObject,
-    ) {
-        @Serializable
-        class MediaObject(
-            val episodes: Int? = null,
-            val nextAiringEpisode: NextAiringObject? = null,
-        ) {
-            @Serializable
-            class NextAiringObject(
-                val episode: Int,
-            )
-        }
-    }
-}
-
-@Serializable
 class AnilistToMalResponse(
     val data: DataObject,
 ) {
@@ -188,10 +167,16 @@ class AnilistToMalResponse(
     ) {
         @Serializable
         class MediaObject(
-            val id: Int,
             val status: String,
             val idMal: Int? = null,
-        )
+            val episodes: Int? = null,
+            val nextAiringEpisode: NextAiringObject? = null,
+        ) {
+            @Serializable
+            class NextAiringObject(
+                val episode: Int,
+            )
+        }
     }
 }
 

@@ -33,6 +33,9 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
+// MyAnimeList data, same answers on both: the second one is only asked when the first one fails.
+internal val MAL_API_URLS = listOf("https://api.tenrai.org/v1", "https://api.jikan.moe/v4")
+
 class AniList :
     AnimeHttpSource(),
     ConfigurableAnimeSource {
@@ -48,7 +51,9 @@ class AniList :
     override val supportsLatest = true
 
     override val client = network.client.newBuilder()
-        .rateLimitHost("https://api.jikan.moe".toHttpUrl(), 1, 1L, TimeUnit.SECONDS)
+        .apply { MAL_API_URLS.forEach { rateLimitHost(it.toHttpUrl(), 1, 1L, TimeUnit.SECONDS) } }
+        // The app gives up after 30 seconds, a dead API must not use them all
+        .connectTimeout(5L, TimeUnit.SECONDS)
         .build()
 
     private val json: Json by injectLazy()
@@ -174,7 +179,7 @@ class AniList :
         val currentTime = System.currentTimeMillis() / 1000L
         val lastRefresh = lastRefreshed.getOrDefault(anime.url, 0L)
 
-        val newAnime = if (currentTime - lastRefresh < refreshInterval) {
+        val newAnime = if (currentTime - lastRefresh < refreshInterval && currentAnime == anime.url && coverList.isNotEmpty()) {
             anime.apply {
                 thumbnail_url = coverList[coverIndex]
                 coverIndex = (coverIndex + 1) % coverList.size
@@ -219,16 +224,21 @@ class AniList :
             currentAnime = ""
             val type = if (animeData.format == "MOVIE") "movies" else "tv"
 
-            val data = mappings.firstOrNull {
-                it.anilistId == anime.url.toInt()
-            }
-            val malId = data?.malId?.toString()
-            val tvdbId = data?.thetvdbId?.toString()
-
             coverList = buildList {
                 add(anime.thumbnail_url ?: "")
-                malId?.let { addAll(coverProviders.getMALCovers(malId)) }
-                tvdbId?.let { addAll(coverProviders.getFanartCovers(tvdbId, type)) }
+                // The other covers are optional, the details must not fail with them
+                try {
+                    val data = mappings.firstOrNull {
+                        it.anilistId == anime.url.toInt()
+                    }
+                    val malId = data?.malId?.toString()
+                    val tvdbId = data?.thetvdbId?.toString()
+
+                    malId?.let { addAll(coverProviders.getMALCovers(malId)) }
+                    tvdbId?.let { addAll(coverProviders.getFanartCovers(tvdbId, type)) }
+                } catch (e: Exception) {
+                    Log.e("Anilist-Ext", "Failed to get more covers: ${e.message}")
+                }
             }.filter { it.isNotEmpty() }
 
             currentAnime = anime.url
@@ -244,11 +254,8 @@ class AniList :
         val currentTime = System.currentTimeMillis() / 1000L
         val lastRefresh = lastRefreshed.getOrDefault(anime.url, 0L)
 
-        val episodeList = if (currentTime - lastRefresh < refreshInterval) {
-            episodeListMap.getOrDefault(anime.url, emptyList())
-        } else {
-            super.getEpisodeList(anime)
-        }
+        val episodeList = episodeListMap[anime.url]?.takeIf { currentTime - lastRefresh < refreshInterval }
+            ?: super.getEpisodeList(anime)
 
         episodeListMap[anime.url] = episodeList
         return episodeList
@@ -276,19 +283,17 @@ class AniList :
         }
 
         val malId = data.idMal
-        val anilistId = data.id
-
-        val episodeData = client.newCall(anilistEpisodeRequest(anilistId)).execute()
-            .parseAs<AniListEpisodeResponse>().data.media
-        val episodeCount = episodeData.nextAiringEpisode?.episode?.minus(1)
-            ?: episodeData.episodes ?: 0
+        val episodeCount = data.nextAiringEpisode?.episode?.minus(1)
+            ?: data.episodes ?: 0
 
         if (malId != null) {
-            val episodeList = try {
-                getFromMal(malId, episodeCount)
-            } catch (e: Exception) {
-                Log.e("Anilist-Ext", "Failed to get episodes from mal: ${e.message}")
-                null
+            val episodeList = MAL_API_URLS.firstNotNullOfOrNull { malApiUrl ->
+                try {
+                    getFromMal(malApiUrl, malId, episodeCount)
+                } catch (e: Exception) {
+                    Log.e("Anilist-Ext", "Failed to get episodes from $malApiUrl: ${e.message}")
+                    null
+                }
             }
 
             if (episodeList != null) {
@@ -307,24 +312,9 @@ class AniList :
         }.reversed()
     }
 
-    private fun anilistEpisodeRequest(anilistId: Int): Request {
-        val variablesObject = buildJsonObject {
-            put("id", anilistId)
-            put("type", "ANIME")
-        }
-        val variables = json.encodeToString(variablesObject)
-
-        val body = FormBody.Builder().apply {
-            add("query", getEpisodeQuery())
-            add("variables", variables)
-        }.build()
-
-        return POST(apiUrl, body = body)
-    }
-
-    private fun getSingleEpisodeFromMal(malId: Int): List<SEpisode> {
+    private fun getSingleEpisodeFromMal(malApiUrl: String, malId: Int): List<SEpisode> {
         val animeData = client.newCall(
-            GET("https://api.jikan.moe/v4/anime/$malId", headers),
+            GET("$malApiUrl/anime/$malId", headers),
         ).execute().parseAs<JikanAnimeDto>().data
 
         return listOf(
@@ -337,7 +327,7 @@ class AniList :
         )
     }
 
-    private fun getFromMal(malId: Int, episodeCount: Int): List<SEpisode> {
+    private fun getFromMal(malApiUrl: String, malId: Int, episodeCount: Int): List<SEpisode> {
         val markFillers = preferences.markFiller
         val episodeList = mutableListOf<SEpisode>()
 
@@ -345,11 +335,11 @@ class AniList :
         var page = 1
         while (hasNextPage) {
             val data = client.newCall(
-                GET("https://api.jikan.moe/v4/anime/$malId/episodes?page=$page", headers),
+                GET("$malApiUrl/anime/$malId/episodes?page=$page", headers),
             ).execute().parseAs<JikanEpisodesDto>()
 
             if (data.pagination.lastPage == 1 && data.data.isEmpty()) {
-                return getSingleEpisodeFromMal(malId)
+                return getSingleEpisodeFromMal(malApiUrl, malId)
             }
 
             episodeList.addAll(
@@ -387,7 +377,7 @@ class AniList :
 
     // ============================ Video Links =============================
 
-    override fun videoListRequest(episode: SEpisode): Request = throw UnsupportedOperationException()
+    override fun videoListRequest(episode: SEpisode): Request = throw UnsupportedOperationException("AniList has no videos, use another extension to watch")
 
     override fun videoListParse(response: Response): List<Video> = throw UnsupportedOperationException()
 

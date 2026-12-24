@@ -6,21 +6,16 @@ import okhttp3.Headers
 import okhttp3.OkHttpClient
 
 class CoverProviders(private val client: OkHttpClient, private val headers: Headers) {
-    fun getMALCovers(malId: String): List<String> {
-        return client.newCall(
-            GET("https://api.jikan.moe/v4/anime/$malId/pictures", headers),
-        ).execute().use { response ->
-            if (!response.isSuccessful) return@use emptyList()
-
-            try {
-                response.parseAs<MALPicturesDto>().data?.mapNotNull { imgs ->
+    fun getMALCovers(malId: String): List<String> = MAL_API_URLS.firstNotNullOfOrNull { apiUrl ->
+        try {
+            client.newCall(GET("$apiUrl/anime/$malId/pictures", headers)).execute()
+                .parseAs<MALPicturesDto>().data?.mapNotNull { imgs ->
                     imgs.jpg?.let { it.largeImageUrl ?: it.imageUrl ?: it.smallImageUrl }
-                } ?: emptyList()
-            } catch (_: Exception) {
-                emptyList()
-            }
+                }
+        } catch (_: Exception) {
+            null
         }
-    }
+    } ?: emptyList()
 
     fun getFanartCovers(tvdbId: String, type: String): List<String> {
         return client.newCall(
