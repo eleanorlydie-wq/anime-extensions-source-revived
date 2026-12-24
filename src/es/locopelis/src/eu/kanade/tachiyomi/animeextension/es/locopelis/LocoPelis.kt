@@ -20,13 +20,17 @@ import eu.kanade.tachiyomi.util.asJsoup
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parallelCatchingFlatMapBlocking
 import keiyoushi.utils.parseAs
+import keiyoushi.utils.tryParse
+import keiyoushi.utils.useAsJsoup
 import kotlinx.serialization.Serializable
 import okhttp3.FormBody
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.Response
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.text.SimpleDateFormat
+import java.util.Locale
 
 class LocoPelis :
     ParsedAnimeHttpSource(),
@@ -54,22 +58,26 @@ class LocoPelis :
         private const val PLAYER_PATH = "/player/index.php?h="
 
         private val DATE_FORMATTER by lazy {
-            SimpleDateFormat("yyyy-MM-dd")
+            SimpleDateFormat("yyyy-MM-dd", Locale.ROOT)
         }
+
+        private val SCRIPT_PARAM_REGEX = Regex("""(\w+): "([^"]*)"""")
     }
 
     override fun popularAnimeSelector(): String = "ul.peliculas li.peli_bx"
 
-    override fun popularAnimeRequest(page: Int): Request = GET("$baseUrl/pelicula/peliculas-mas-vistas?page=$page")
+    override fun popularAnimeRequest(page: Int): Request = GET(listingUrl("pelicula/peliculas-mas-vistas", page))
+
+    // "?page=1" only redirects to the plain address, and later pages have their own path
+    private fun listingUrl(path: String, page: Int) = if (page > 1) "$baseUrl/$path/page/$page/" else "$baseUrl/$path"
 
     override fun popularAnimeFromElement(element: Element): SAnime = SAnime.create().apply {
-        title = element.select("h2.titpeli").text()
-        thumbnail_url = element.select("div.peli_img div.peli_img_img a img").attr("src")
-        description = element.select("div.peli_img div.peli_txt p").text().removeSurrounding("\"")
+        title = element.select(".titpeli").text()
+        thumbnail_url = element.select("div.peli_img div.peli_img_img a img").attr("abs:src")
         setUrlWithoutDomain(element.select("div.peli_img div.peli_img_img a").attr("href"))
     }
 
-    override fun popularAnimeNextPageSelector(): String = "#cn div ul.nav li ~ li"
+    override fun popularAnimeNextPageSelector(): String = ".pagination-locopelis .page-item.active + .page-item:not(.nav-endpoint)"
 
     private fun Document.playerFrames() = select(".tab_container .tab_content iframe").filter { it.playerSrc().isNotBlank() }
 
@@ -82,11 +90,7 @@ class LocoPelis :
                 setUrlWithoutDomain(response.request.url.toString())
                 name = "PELÍCULA"
                 episode_number = 1f
-                document.select("div.content div.details ul.dtalist li").map {
-                    if (it.text().contains("Publicado:")) {
-                        date_upload = it.text().replace("Publicado:", "").trim().toDate()
-                    }
-                }
+                date_upload = DATE_FORMATTER.tryParse(document.selectFirst("meta[property=og:updated_time]")?.attr("content"))
             }
         }
     }
@@ -105,12 +109,26 @@ class LocoPelis :
     @Serializable
     private class OptionDto(val name: String = "", val url: String = "")
 
-    // The embedded players are click-to-play stubs; the real host comes from player/api.php
+    private fun Document.scriptParams(marker: String): Map<String, String> = SCRIPT_PARAM_REGEX
+        .findAll(selectFirst("script:containsData($marker)")?.data().orEmpty())
+        .associate { it.groupValues[1] to it.groupValues[2] }
+
+    // The embedded players are click-to-play stubs: the play button opens the loader page, and
+    // the loader page posts the values it carries to player/api.php, which names the real host
     private fun resolvePlayer(url: String): List<String> {
-        val h = url.substringAfter("h=", "").substringBefore("&")
-        if (PLAYER_PATH !in url || h.isBlank()) return listOf(url)
-        val body = FormBody.Builder().add("h", h).build()
-        val refHeaders = headersBuilder().set("Referer", "$url&ver=si").set("X-Requested-With", "XMLHttpRequest").build()
+        if (PLAYER_PATH !in url) return listOf(url)
+        val click = client.newCall(GET(url, headers)).execute().useAsJsoup().scriptParams("ks:")
+        val loaderUrl = url.toHttpUrl().newBuilder().query(null)
+            .addQueryParameter("h", click["h"])
+            .addQueryParameter("ver", "si")
+            .addQueryParameter("kt", click["kt"])
+            .addQueryParameter("ks", click["ks"])
+            .build()
+        val payload = client.newCall(GET(loaderUrl, headers)).execute().useAsJsoup().scriptParams("_lpPayload")
+        val body = FormBody.Builder().apply {
+            listOf("h", "t", "s").forEach { add(it, payload[it].orEmpty()) }
+        }.build()
+        val refHeaders = headersBuilder().set("Referer", "$baseUrl/").set("X-Requested-With", "XMLHttpRequest").build()
         repeat(3) {
             val dto = client.newCall(POST("$baseUrl/player/api.php", refHeaders, body)).execute().use { it.parseAs<PlayerDto>() }
             if (dto.status == 2) {
@@ -124,14 +142,18 @@ class LocoPelis :
     }
 
     override fun videoListParse(response: Response): List<Video> {
-        val document = response.asJsoup()
-        return document.playerFrames().flatMap { resolvePlayer(it.playerSrc()) }.distinct().parallelCatchingFlatMapBlocking { link ->
+        val links = response.asJsoup().playerFrames()
+            .parallelCatchingFlatMapBlocking { resolvePlayer(it.playerSrc()) }
+            .distinct()
+        if (links.isEmpty()) throw Exception("El sitio no entregó ningún servidor para esta película")
+
+        return links.parallelCatchingFlatMapBlocking { link ->
             with(link) {
                 when {
                     contains("streamtape") || contains("stp") || contains("stape")
                     -> StreamTapeExtractor(client).videosFromUrl(this, quality = "StreamTape")
 
-                    contains("doodstream") || contains("dood.") || contains("d000d") || contains("ds2play") || contains("doods.") || contains("playmogo") || contains("myvidplay")
+                    contains("doodstream") || contains("dood.") || contains("d000d") || contains("ds2play") || contains("doods.") || contains("playmogo") || contains("myvidplay") || contains("my3cloud")
                     -> DoodExtractor(client).videosFromUrl(this, "DoodStream")
 
                     contains("ok.ru") || contains("okru") -> OkruExtractor(client).videosFromUrl(this)
@@ -139,12 +161,16 @@ class LocoPelis :
                     contains("vidhide") || contains("streamhide") || contains("guccihide") || contains("streamvid")
                     -> VidHideExtractor(client, headers).videosFromUrl(this)
 
-                    contains("byse") || contains("filemoon") || contains("moonplayer")
+                    contains("filemoon") || contains("moonplayer")
                     -> FilemoonExtractor(client).videosFromUrl(this, "Filemoon - ")
 
+                    // Byse is left out: it only plays on its own page and refuses other players
                     else -> emptyList()
                 }
             }
+        }.ifEmpty {
+            val hosts = links.joinToString { it.substringAfter("//").substringBefore("/") }
+            throw Exception("Ningún servidor compatible respondió: $hosts")
         }
     }
 
@@ -158,9 +184,14 @@ class LocoPelis :
         val filterList = if (filters.isEmpty()) getFilterList() else filters
         val genreFilter = filterList.find { it is GenreFilter } as GenreFilter
         return when {
-            query.isNotBlank() -> GET("$baseUrl/buscar/?q=$query&page=$page")
-            genreFilter.state != 0 && !genreFilter.toUriPart().contains("pelicula/") -> GET("$baseUrl/categoria/${genreFilter.toUriPart()}/?page=$page")
-            genreFilter.state != 0 && genreFilter.toUriPart().contains("pelicula/") -> GET("$baseUrl/${genreFilter.toUriPart()}?page=$page")
+            query.isNotBlank() -> GET(
+                "$baseUrl/buscar/".toHttpUrl().newBuilder()
+                    .addQueryParameter("q", query)
+                    .addQueryParameter("page", page.toString())
+                    .build(),
+            )
+            genreFilter.state != 0 && !genreFilter.toUriPart().contains("pelicula/") -> GET(listingUrl("categoria/${genreFilter.toUriPart()}", page))
+            genreFilter.state != 0 && genreFilter.toUriPart().contains("pelicula/") -> GET(listingUrl(genreFilter.toUriPart(), page))
             else -> popularAnimeRequest(page)
         }
     }
@@ -176,35 +207,28 @@ class LocoPelis :
             arrayOf(
                 Pair("<Selecionar>", ""),
                 Pair("Últ. agregadas", "pelicula/ultimas-peliculas"),
-                Pair("Últ. descargas", "pelicula/ultimas-descargas"),
                 Pair("Más votadas", "pelicula/peliculas-mas-votadas"),
                 Pair("Más visitadas", "pelicula/peliculas-mas-vistas"),
                 Pair("Accion", "accion"),
-                Pair("Adolescente", "adolescente"),
                 Pair("Animacion e Infantil", "animacion-e-infantil"),
                 Pair("Anime", "anime"),
                 Pair("Artes Marciales", "artes-marciales"),
-                Pair("Asiaticas", "asiaticas"),
                 Pair("Aventura", "aventura"),
                 Pair("Bélico (Guerra)", "belico"),
                 Pair("Ciencia Ficcion", "ciencia-ficcion"),
-                Pair("Cine negro", "cine-negro"),
                 Pair("Comedia", "comedia"),
                 Pair("Deporte", "deporte"),
                 Pair("Documentales", "documentales"),
                 Pair("Drama", "drama"),
                 Pair("Eroticas +18", "eroticas"),
                 Pair("Fantasia", "fantasia"),
-                Pair("Hindu", "hindu"),
                 Pair("Intriga", "intriga"),
                 Pair("Musical", "musical"),
                 Pair("Religiosas", "religiosas"),
                 Pair("Romance", "romance"),
                 Pair("Suspenso", "suspenso"),
                 Pair("Terror", "terror"),
-                Pair("Vampiros", "vampiros"),
                 Pair("Western", "western"),
-                Pair("Zombies", "zombies"),
             ),
         )
 
@@ -219,22 +243,23 @@ class LocoPelis :
     override fun searchAnimeSelector(): String = popularAnimeSelector()
 
     override fun animeDetailsParse(document: Document): SAnime = SAnime.create().apply {
-        thumbnail_url = document.selectFirst("div.intsd div.peli_img_int img")?.attr("abs:src")
-        description = document.selectFirst("div.content span div.sinoptxt strong")?.text()?.removeSurrounding("\"")
+        document.selectFirst("h1.movie-title")?.let { title = it.text() }
+        thumbnail_url = document.selectFirst("#primaryimage")?.attr("abs:src")
+        description = document.selectFirst("#sinopsis")?.text()
+        genre = document.select(".movie-pills .pill-genre, #tags .movie-tag-pill")
+            .map { it.text().removePrefix("#") }
+            .distinct()
+            .joinToString()
+        author = document.selectFirst(".director-name")?.text()
+        artist = document.select(".actor-name").eachText().take(6).joinToString()
         status = SAnime.COMPLETED
-        document.select("div.content div.details ul.dtalist li").map { it.text().lowercase() }.map { textContent ->
-            when {
-                "titulo latino" in textContent -> title = textContent.replace("titulo latino:", "").trim()
-                "genero" in textContent -> genre = textContent.replace("genero:", "").trim()
-            }
-        }
     }
 
     override fun latestUpdatesNextPageSelector() = popularAnimeNextPageSelector()
 
     override fun latestUpdatesFromElement(element: Element) = popularAnimeFromElement(element)
 
-    override fun latestUpdatesRequest(page: Int) = GET("$baseUrl/pelicula/ultimas-peliculas?page=$page")
+    override fun latestUpdatesRequest(page: Int) = GET(listingUrl("pelicula/ultimas-peliculas", page))
 
     override fun latestUpdatesSelector() = popularAnimeSelector()
 
@@ -249,8 +274,6 @@ class LocoPelis :
             ),
         ).reversed()
     }
-
-    private fun String.toDate(): Long = runCatching { DATE_FORMATTER.parse(trim())?.time }.getOrNull() ?: 0L
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         ListPreference(screen.context).apply {
