@@ -41,6 +41,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.Response
 import org.jsoup.Jsoup
@@ -48,6 +49,7 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLDecoder
 import java.security.MessageDigest
+import java.util.Calendar
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -62,7 +64,7 @@ open class Serieskao :
 
     override val lang = "es"
 
-    override val supportsLatest = false
+    override val supportsLatest = true
 
     private val preferences by getPreferencesLazy()
 
@@ -89,12 +91,13 @@ open class Serieskao :
         private val POW_DIFFICULTY_REGEX = """POW_DIFFICULTY\s*=\s*(\d+)""".toRegex()
         private val POW_SALT_REGEX = """POW_SALT\s*=\s*['"]([^'"]+)['"]""".toRegex()
         private const val POW_MAX_NONCE = 5_000_000
+        private val EPISODE_ANCHOR_REGEX = """#s(\d+)-e(\d+)$""".toRegex()
         private val DATA_LINK_REGEX = """dataLink\s*=\s*([^;]+);""".toRegex(RegexOption.DOT_MATCHES_ALL)
     }
 
     override fun popularAnimeSelector(): String = "article.card"
 
-    override fun popularAnimeRequest(page: Int): Request = GET("$baseUrl/series?page=$page")
+    override fun popularAnimeRequest(page: Int): Request = GET("$baseUrl/series/populares?page=$page", headers)
 
     override fun popularAnimeFromElement(element: Element): SAnime = SAnime.create().apply {
         setUrlWithoutDomain(element.selectFirst("a.card__link")!!.attr("href"))
@@ -103,7 +106,7 @@ open class Serieskao :
 
         val image = element.selectFirst("img")
         val thumb = image?.attr("src").orEmpty().ifBlank { image?.attr("data-src").orEmpty() }
-        thumbnail_url = thumb.replace("/w300/", "/w500/")
+        thumbnail_url = thumb.replace("/w200/", "/w500/")
     }
 
     override fun popularAnimeNextPageSelector(): String = "a.pagination__btn[aria-label=Siguiente]"
@@ -157,23 +160,39 @@ open class Serieskao :
 
     override fun episodeFromElement(element: Element) = throw UnsupportedOperationException()
 
+    // Episodes are anchors on the series page (/serie/<slug>#s1-e24), their servers come from the API.
+    override fun videoListRequest(episode: SEpisode): Request {
+        val (season, number) = EPISODE_ANCHOR_REGEX.find(episode.url)?.destructured
+            ?: return super.videoListRequest(episode)
+        val path = episode.url.substringBefore("#")
+        val apiHeaders = headersBuilder().set("Referer", baseUrl + path).build()
+        return GET("$baseUrl/api/episodio$path/$season/$number", apiHeaders)
+    }
+
     override fun videoListParse(response: Response): List<Video> {
-        val document = response.useAsJsoup()
-        val playerUrls = document.select("iframe#player-iframe[src], iframe[src*=/vidurl/]")
-            .map { it.attr("abs:src") }
+        val document = if (response.request.url.encodedPath.startsWith("/api/")) {
+            Jsoup.parseBodyFragment(response.parseAs<EpisodeDto>().html, baseUrl)
+        } else {
+            response.useAsJsoup()
+        }
+        val playerUrls = document.select(".server-btn[data-url]").map { it.attr("abs:data-url") }
+            .ifEmpty { document.select("iframe#player-iframe[src], iframe[src*=/vidurl/]").map { it.attr("abs:src") } }
             .filter { it.startsWith("http") }
             .distinct()
 
-        if (playerUrls.isEmpty()) return emptyList()
+        if (playerUrls.isEmpty()) throw Exception("No se encontraron servidores para este título")
 
-        val referer = response.request.url.toString()
-        val headers = headersBuilder().set("Referer", referer).build()
+        val headers = headersBuilder().set("Referer", "$baseUrl/").build()
 
-        return playerUrls.parallelCatchingFlatMapBlocking { videoUrl ->
+        val videos = playerUrls.parallelCatchingFlatMapBlocking { videoUrl ->
             val body = client.newCall(GET(videoUrl, headers)).awaitSuccess().bodyString()
             if (body.isBlank()) return@parallelCatchingFlatMapBlocking emptyList()
 
             val bodyDoc = Jsoup.parse(body)
+            bodyDoc.selectFirst("iframe[src*=uqload]")?.let {
+                return@parallelCatchingFlatMapBlocking uqloadExtractor.videosFromUrl(it.attr("src"))
+            }
+
             val parsedLinks = extractNewExtractorLinks(bodyDoc, body)
 
             if (parsedLinks.isNullOrEmpty()) {
@@ -184,6 +203,10 @@ open class Serieskao :
             parsedLinks.parallelCatchingFlatMap { (url, lang) ->
                 serverVideoResolver(url, lang)
             }
+        }
+
+        return videos.ifEmpty {
+            throw Exception("El reproductor de este título solo funciona en la web. Ábrelo en WebView")
         }
     }
 
@@ -449,9 +472,15 @@ open class Serieskao :
         val tagFilter = filterList.find { it is YearFilter } as YearFilter
 
         return when {
-            query.isNotBlank() -> GET("$baseUrl/search?s=$query&page=$page", headers)
+            query.isNotBlank() -> GET(
+                "$baseUrl/search".toHttpUrl().newBuilder()
+                    .addQueryParameter("s", query)
+                    .addQueryParameter("page", page.toString())
+                    .build(),
+                headers,
+            )
             genreFilter.state != 0 -> GET("$baseUrl/${genreFilter.toUriPart()}?page=$page")
-            tagFilter.state != 0 -> GET("$baseUrl/series?year=${tagFilter.toUriPart()}&page=$page")
+            tagFilter.state != 0 -> GET("$baseUrl/year/${tagFilter.toUriPart()}?page=$page")
             else -> GET("$baseUrl/peliculas?page=$page")
         }
     }
@@ -463,19 +492,20 @@ open class Serieskao :
 
     override fun animeDetailsParse(document: Document): SAnime = SAnime.create().apply {
         title = document.selectFirst("h1.detail-hero__title")?.text()?.ifBlank { "Sin título" } ?: "Sin título"
-        thumbnail_url = document.selectFirst("figure.detail-hero__poster img")?.attr("src")
+        thumbnail_url = document.selectFirst("figure.detail-hero__poster img")?.attr("src")?.replace("/w300/", "/w500/")
         description = document.selectFirst(".detail-hero__desc")?.text()
         genre = document.select("a.detail-hero__genre").joinToString { it.text() }
-        status = SAnime.COMPLETED
+        // The site doesn't say whether a series has ended
+        status = if (document.location().contains("/pelicula/")) SAnime.COMPLETED else SAnime.UNKNOWN
     }
 
-    override fun latestUpdatesNextPageSelector() = throw UnsupportedOperationException()
+    override fun latestUpdatesNextPageSelector() = popularAnimeNextPageSelector()
 
-    override fun latestUpdatesFromElement(element: Element) = throw UnsupportedOperationException()
+    override fun latestUpdatesFromElement(element: Element) = popularAnimeFromElement(element)
 
-    override fun latestUpdatesRequest(page: Int) = throw UnsupportedOperationException()
+    override fun latestUpdatesRequest(page: Int) = GET("$baseUrl/series?page=$page", headers)
 
-    override fun latestUpdatesSelector() = throw UnsupportedOperationException()
+    override fun latestUpdatesSelector() = popularAnimeSelector()
 
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(
         AnimeFilter.Header("La busqueda por texto ignora el filtro de año"),
@@ -496,11 +526,13 @@ open class Serieskao :
                 Pair("Acción", "generos/accion"),
                 Pair("Animación", "generos/animacion"),
                 Pair("Aventura", "generos/aventura"),
+                Pair("Bélica", "generos/belica"),
                 Pair("Ciencia Ficción", "generos/ciencia-ficcion"),
                 Pair("Comedia", "generos/comedia"),
                 Pair("Crimen", "generos/crimen"),
                 Pair("Documental", "generos/documental"),
                 Pair("Drama", "generos/drama"),
+                Pair("Familia", "generos/familia"),
                 Pair("Fantasía", "generos/fantasia"),
                 Pair("Foreign", "generos/foreign"),
                 Pair("Guerra", "generos/guerra"),
@@ -517,7 +549,7 @@ open class Serieskao :
         UriPartFilter(
             "Año",
             arrayOf(Pair("<selecionar>", "")) +
-                (2024 downTo 1979).map {
+                (Calendar.getInstance().get(Calendar.YEAR) downTo 1979).map {
                     Pair(it.toString(), it.toString())
                 }.toTypedArray(),
         )
@@ -525,6 +557,9 @@ open class Serieskao :
     open class UriPartFilter(displayName: String, val vals: Array<Pair<String, String>>) : AnimeFilter.Select<String>(displayName, vals.map { it.first }.toTypedArray()) {
         fun toUriPart() = vals[state].second
     }
+
+    @Serializable
+    data class EpisodeDto(val html: String)
 
     @Serializable
     data class Item(
