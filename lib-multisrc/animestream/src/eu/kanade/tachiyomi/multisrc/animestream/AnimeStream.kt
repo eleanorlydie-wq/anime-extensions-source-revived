@@ -27,6 +27,8 @@ import keiyoushi.utils.parallelCatchingFlatMapBlocking
 import keiyoushi.utils.tryParse
 import keiyoushi.utils.useAsJsoup
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -84,9 +86,9 @@ abstract class AnimeStream(
     protected open val animeListUrl = "$baseUrl/anime"
 
     // ============================== Popular ===============================
-    override suspend fun getPopularAnime(page: Int): AnimesPage {
-        fetchFilterList()
-        return super.getPopularAnime(page)
+    override suspend fun getPopularAnime(page: Int): AnimesPage = coroutineScope {
+        launch(Dispatchers.IO) { fetchFilterList() }
+        super@AnimeStream.getPopularAnime(page)
     }
 
     override fun popularAnimeRequest(page: Int) = GET("$animeListUrl/?page=$page&order=popular")
@@ -98,9 +100,9 @@ abstract class AnimeStream(
     override fun popularAnimeNextPageSelector(): String? = searchAnimeNextPageSelector()
 
     // =============================== Latest ===============================
-    override suspend fun getLatestUpdates(page: Int): AnimesPage {
-        fetchFilterList()
-        return super.getLatestUpdates(page)
+    override suspend fun getLatestUpdates(page: Int): AnimesPage = coroutineScope {
+        launch(Dispatchers.IO) { fetchFilterList() }
+        super@AnimeStream.getLatestUpdates(page)
     }
 
     override fun latestUpdatesRequest(page: Int) = GET("$animeListUrl/?page=$page&order=update")
@@ -145,7 +147,10 @@ abstract class AnimeStream(
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val params = AnimeStreamFilters.getSearchParameters(filters)
         return if (query.isNotEmpty()) {
-            GET("$baseUrl/page/$page/?s=$query")
+            val url = "$baseUrl/page/$page/".toHttpUrl().newBuilder()
+                .addQueryParameter("s", query)
+                .build()
+            GET(url)
         } else {
             val multiString = buildString {
                 if (params.genres.isNotEmpty()) append(params.genres + "&")
@@ -181,7 +186,7 @@ abstract class AnimeStream(
             withContext(Dispatchers.IO) {
                 runCatching {
                     AnimeStreamFilters.filterElements =
-                        client.newCall(GET(animeListUrl)).awaitSuccess()
+                        client.newCall(GET("$animeListUrl/")).awaitSuccess()
                             .useAsJsoup()
                             .select(filtersSelector)
                 }
