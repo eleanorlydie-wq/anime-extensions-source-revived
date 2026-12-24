@@ -4,7 +4,9 @@ import aniyomi.lib.bloggerextractor.BloggerExtractor
 import eu.kanade.tachiyomi.animeextension.pt.animesdrive.extractors.UniversalExtractor
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
+import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.SAnime
+import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.multisrc.dooplay.DooPlay
 import eu.kanade.tachiyomi.network.GET
@@ -28,7 +30,29 @@ class AnimesDrive :
     ) {
 
     // ============================== Popular ===============================
+    override fun popularAnimeSelector() = "div.aqt10s-panel > article.aqt10s-leader, div.aqt10s-panel a.aqt10s-row"
+
     override fun popularAnimeRequest(page: Int) = GET("$baseUrl/anime", headers)
+
+    override fun popularAnimeFromElement(element: Element): SAnime {
+        if (element.selectFirst("img") != null) return super.popularAnimeFromElement(element)
+
+        // The first place of each ranking only has its picture in the style attribute.
+        return SAnime.create().apply {
+            val link = element.selectFirst("a[href]")!!
+            setUrlWithoutDomain(link.attr("href"))
+            title = link.attr("aria-label")
+            thumbnail_url = element.attr("style")
+                .substringAfter("url('", "")
+                .substringBefore("')")
+        }
+    }
+
+    // The page has one ranking per day, week and month, with many titles in common.
+    override fun popularAnimeParse(response: Response): AnimesPage {
+        val page = super.popularAnimeParse(response)
+        return AnimesPage(page.animes.distinctBy { it.url }, page.hasNextPage)
+    }
 
     // =============================== Latest ===============================
     override fun latestUpdatesNextPageSelector() = "div.pagination > a.arrow_pag > i.fa-caret-right"
@@ -63,15 +87,18 @@ class AnimesDrive :
     }
 
     // =========================== Anime Details ============================
+    // The "all episodes" link of an episode page, its parent has to be the link itself.
+    override val animeMenuSelector = "div.pag_episodes div.aq-nav-all > a[href] > span.aq-nav-icon"
+
     override val additionalInfoSelector = "div.wp-content"
 
     override fun Document.getDescription(): String = select("$additionalInfoSelector p")
-        .first { !it.text().contains("Título Alternativo") }
-        ?.let { it.text() + "\n" }
+        .firstOrNull { !it.text().contains("Título Alternativo") }
+        ?.let { it.text().substringAfter("Sinopse: ") + "\n" }
         ?: ""
 
     fun Document.getAlternativeTitle(): String = select("$additionalInfoSelector p")
-        .first { it.text().contains("Título Alternativo") }
+        .firstOrNull { it.text().contains("Título Alternativo") }
         ?.let { it.text() + "\n" }
         ?: ""
 
@@ -104,29 +131,64 @@ class AnimesDrive :
         }
     }
 
+    // ============================== Episodes ==============================
+    override fun episodeListSelector() = "div.episodios-grid > div.episode-card"
+
+    override fun episodeFromElement(element: Element, seasonName: String): SEpisode = SEpisode.create().apply {
+        val epNum = element.attr("data-episode-number").trim()
+        val episodeName = element.attr("data-episode-title").trim()
+        episode_number = epNum.toFloatOrNull() ?: 0F
+        name = "$episodeSeasonPrefix $seasonName x $epNum - $episodeName"
+        setUrlWithoutDomain(element.selectFirst("a[href]")!!.attr("href"))
+    }
+
     // ============================ Video Links =============================
     override fun videoListParse(response: Response): List<Video> {
         val document = response.useAsJsoup()
-        val players = document.select("ul#playeroptionsul li")
-        return players.parallelCatchingFlatMapBlocking(::getPlayerVideos)
+        val sources = document.select("div.animeq-player__source")
+        if (sources.isEmpty()) {
+            // Movie pages still use the player options.
+            return document.select("ul#playeroptionsul li")
+                .parallelCatchingFlatMapBlocking(::getPlayerVideos)
+                .ensureNotEmpty()
+        }
+
+        return sources.parallelCatchingFlatMapBlocking { source ->
+            val index = source.attr("data-animeq-source")
+            val name = document.selectFirst("button[data-animeq-switch=$index]")
+                ?.attr("data-source-name").orEmpty().toQuality()
+
+            val videoUrl = source.selectFirst("video > source[src]")?.attr("abs:src")
+                ?: source.selectFirst("[data-video-src]")?.attr("abs:data-video-src")
+            if (videoUrl != null) {
+                listOf(Video(videoUrl, name, videoUrl, headers))
+            } else {
+                getVideosFromUrl(source.selectFirst("iframe[src]")?.attr("abs:src").orEmpty(), name)
+            }
+        }.ensureNotEmpty()
     }
+
+    private fun List<Video>.ensureNotEmpty() = ifEmpty { throw Exception("Nenhum vídeo disponível neste episódio") }
 
     private val bloggerExtractor by lazy { BloggerExtractor(client) }
     private val universalExtractor by lazy { UniversalExtractor(client) }
 
     private suspend fun getPlayerVideos(player: Element): List<Video> {
-        val name = player.selectFirst("span.title")!!.text()
-            .run {
-                when (this.uppercase()) {
-                    "SD" -> "360p"
-                    "HD" -> "720p"
-                    "SD/HD", "SD / HD" -> "720p"
-                    "FHD", "FULLHD", "FULLHD / HLS" -> "1080p"
-                    else -> this
-                }
-            }
+        val name = player.selectFirst("span.title")?.text().orEmpty().toQuality()
+        return getVideosFromUrl(getPlayerUrl(player), name)
+    }
 
-        val url = getPlayerUrl(player)
+    private fun String.toQuality() = when (uppercase()) {
+        "" -> "Player"
+        "SD" -> "360p"
+        "HD" -> "720p"
+        "SD/HD", "SD / HD" -> "720p"
+        "FHD", "FULLHD", "FULLHD / HLS" -> "1080p"
+        else -> this
+    }
+
+    private suspend fun getVideosFromUrl(url: String, name: String): List<Video> {
+        if (!url.startsWith("http")) return emptyList()
 
         val videos = when {
             "blogger.com" in url -> bloggerExtractor.videosFromUrl(url, headers)
