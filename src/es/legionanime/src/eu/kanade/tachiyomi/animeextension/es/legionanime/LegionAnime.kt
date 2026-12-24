@@ -24,8 +24,8 @@ import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.util.asJsoup
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parallelCatchingFlatMapBlocking
-import keiyoushi.utils.useAsJsoup
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -36,6 +36,7 @@ import okhttp3.Response
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import uy.kohesive.injekt.injectLazy
+import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Locale
 
@@ -65,23 +66,9 @@ class LegionAnime :
         val studioIds = anime["studios"]!!.jsonPrimitive.content.split(",")
         val studio = studioIds.mapNotNull { it.toIntOrNull() }
             .mapNotNull { id -> STUDIOS_MAP.filter { it.value == id }.keys.firstOrNull() }
-        val malid = anime["mal_id"]!!.jsonPrimitive.content
-        var thumb: String? = null
-
-        try {
-            val jikanResponse = client.newCall(GET("https://api.jikan.moe/v4/anime/$malid")).execute().useAsJsoup().body().text()
-            val jikanJson = json.decodeFromString<JsonObject>(jikanResponse)
-            val pictures = jikanJson["data"]!!.jsonObject["images"]!!.jsonObject["jpg"]!!.jsonObject
-            thumb = pictures["large_image_url"]!!.jsonPrimitive.content
-        } catch (_: Exception) {
-            // ignore
-        }
 
         return SAnime.create().apply {
             title = anime["name"]!!.jsonPrimitive.content
-            if (thumb != null) {
-                thumbnail_url = thumb
-            }
             description = anime["synopsis"]!!.jsonPrimitive.content
             genre = anime["genres"]!!.jsonPrimitive.content
             author = studio.joinToString { it }
@@ -110,7 +97,7 @@ class LegionAnime :
     override fun latestUpdatesRequest(page: Int): Request {
         val body = FormBody.Builder().add("apyki", API_KEY).build()
         return POST(
-            "$baseUrl/v2/directories?studio=0&not_genre=&year=&orderBy=2&language=&type=&duration=&search=&letter=0&limit=24&genre=&season=&page=${(page - 1) * 24}&status=",
+            "$baseUrl/v2/directories?studio=0&not_genre=&year=&orderBy=2&language=&type=&duration=&search=&letter=0&limit=$ITEMS_PER_PAGE&genre=&season=&page=${(page - 1) * ITEMS_PER_PAGE}&status=",
             headers = headers1,
             body = body,
         )
@@ -121,7 +108,7 @@ class LegionAnime :
     override fun popularAnimeRequest(page: Int): Request {
         val body = FormBody.Builder().add("apyki", API_KEY).build()
         return POST(
-            "$baseUrl/v2/directories?studio=0&not_genre=&year=&orderBy=4&language=&type=&duration=&search=&letter=0&limit=24&genre=&season=&page=${(page - 1) * 24}&status=",
+            "$baseUrl/v2/directories?studio=0&not_genre=&year=&orderBy=4&language=&type=&duration=&search=&letter=0&limit=$ITEMS_PER_PAGE&genre=&season=&page=${(page - 1) * ITEMS_PER_PAGE}&status=",
             headers = headers1,
             body = body,
         )
@@ -129,23 +116,18 @@ class LegionAnime :
 
     override fun popularAnimeParse(response: Response): AnimesPage {
         val responseJson = json.decodeFromString<JsonObject>(response.asJsoup().body().text())
-        try {
-            val animeArray = responseJson["response"]!!.jsonArray
-            return AnimesPage(
-                animeArray.map {
-                    val animeDetail = it.jsonObject
-                    val animeId = animeDetail["id"]!!.jsonPrimitive.content
-                    SAnime.create().apply {
-                        title = animeDetail["nombre"]!!.jsonPrimitive.content
-                        url = "$baseUrl/v1/episodes/$animeId"
-                        thumbnail_url = AIP.random() + animeDetail["img_url"]!!.jsonPrimitive.content
-                    }
-                },
-                true,
-            )
-        } catch (_: Exception) {
-            return AnimesPage(emptyList(), false)
+        // A text takes the place of the list when nothing was found
+        val animeArray = responseJson["response"] as? JsonArray ?: return AnimesPage(emptyList(), false)
+        val animes = animeArray.map {
+            val animeDetail = it.jsonObject
+            val animeId = animeDetail["id"]!!.jsonPrimitive.content
+            SAnime.create().apply {
+                title = animeDetail["nombre"]!!.jsonPrimitive.content
+                url = "$baseUrl/v1/episodes/$animeId"
+                thumbnail_url = AIP.random() + animeDetail["img_url"]!!.jsonPrimitive.content
+            }
         }
+        return AnimesPage(animes, animes.size == ITEMS_PER_PAGE)
     }
 
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
@@ -173,7 +155,8 @@ class LegionAnime :
             .takeIf { it.isNotEmpty() } ?: "0"
 
         val status = stateFilter.toUriPart()
-        val orderBy = orderByFilter.toUriPart()
+        // Without an order the site lists the newest first, which hides a known series behind its films and specials
+        val orderBy = orderByFilter.toUriPart().ifEmpty { if (query.isBlank()) "" else "4" }
 
         val url = buildAnimeSearchUrl(query, page, genre, orderBy, excludeGenre, studio, status)
 
@@ -198,45 +181,23 @@ class LegionAnime :
         excludeGenre: String?,
         studio: String,
         status: String?,
-    ): String {
-        val itemsPerPage = 24
-        return "$baseUrl/v2/directories?" +
-            "studio=$studio&" +
-            "not_genre=$excludeGenre&" +
-            "year=&" +
-            "orderBy=$orderBy&" +
-            "language=&" +
-            "type=&" +
-            "duration=&" +
-            "search=$query&" +
-            "letter=0&" +
-            "limit=$itemsPerPage&" +
-            "genre=$genre&" +
-            "season=&" +
-            "page=${(page - 1) * itemsPerPage}&" +
-            "status=$status"
-    }
+    ): String = "$baseUrl/v2/directories?" +
+        "studio=$studio&" +
+        "not_genre=$excludeGenre&" +
+        "year=&" +
+        "orderBy=$orderBy&" +
+        "language=&" +
+        "type=&" +
+        "duration=&" +
+        "search=${URLEncoder.encode(query, "UTF-8")}&" +
+        "letter=0&" +
+        "limit=$ITEMS_PER_PAGE&" +
+        "genre=$genre&" +
+        "season=&" +
+        "page=${(page - 1) * ITEMS_PER_PAGE}&" +
+        "status=$status"
 
-    override fun searchAnimeParse(response: Response): AnimesPage {
-        val responseJson = json.decodeFromString<JsonObject>(response.asJsoup().body().text())
-        try {
-            val animeArray = responseJson["response"]!!.jsonArray
-            return AnimesPage(
-                animeArray.map {
-                    val animeDetail = it.jsonObject
-                    val animeId = animeDetail["id"]!!.jsonPrimitive.content
-                    SAnime.create().apply {
-                        title = animeDetail["nombre"]!!.jsonPrimitive.content
-                        url = "$baseUrl/v1/episodes/$animeId"
-                        thumbnail_url = AIP.random() + animeDetail["img_url"]!!.jsonPrimitive.content
-                    }
-                },
-                false,
-            )
-        } catch (_: Exception) {
-            return AnimesPage(emptyList(), false)
-        }
-    }
+    override fun searchAnimeParse(response: Response): AnimesPage = popularAnimeParse(response)
 
     override fun videoListRequest(episode: SEpisode): Request {
         val body = FormBody.Builder().add("apyki", API_KEY).build()
@@ -251,7 +212,7 @@ class LegionAnime :
         val jsonResponse = json.decodeFromString<JsonObject>(response.asJsoup().body().text())
         val responseArray = jsonResponse["response"]!!.jsonObject
         val players = responseArray["players"]!!.jsonArray
-        return players.parallelCatchingFlatMapBlocking {
+        val videos = players.parallelCatchingFlatMapBlocking {
             val server = it.jsonObject["option"]!!.jsonPrimitive.content
             val preUrl = it.jsonObject["name"]!!.jsonPrimitive.content
 
@@ -262,6 +223,7 @@ class LegionAnime :
             }
             parseExtractors(url, server)
         }
+        return videos.ifEmpty { throw Exception("El sitio no entrega a la extensión los vídeos de este episodio") }
     }
 
     private suspend fun parseExtractors(url: String, server: String): List<Video> = when {
@@ -378,6 +340,7 @@ class LegionAnime :
     private fun parseDate(dateStr: String): Long = runCatching { DATE_FORMATTER.parse(dateStr)?.time }
         .getOrNull() ?: 0L
     companion object {
+        private const val ITEMS_PER_PAGE = 24
         private val DATE_FORMATTER by lazy {
             SimpleDateFormat("dd-MM-yyyy", Locale.ENGLISH)
         }
