@@ -1,63 +1,96 @@
 package eu.kanade.tachiyomi.animeextension.id.animeindo
 
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
-import eu.kanade.tachiyomi.multisrc.animestream.AnimeStreamFilters.CheckBoxFilterList
 import eu.kanade.tachiyomi.multisrc.animestream.AnimeStreamFilters.QueryPartFilter
-import eu.kanade.tachiyomi.multisrc.animestream.AnimeStreamFilters.asQueryPart
-import eu.kanade.tachiyomi.multisrc.animestream.AnimeStreamFilters.filterElements
-import eu.kanade.tachiyomi.multisrc.animestream.AnimeStreamFilters.filterInitialized
-import eu.kanade.tachiyomi.multisrc.animestream.AnimeStreamFilters.parseCheckbox
 
 object AnimeIndoFilters {
-    internal class GenresFilter(name: String) : CheckBoxFilterList(name, GENRES_LIST)
-    internal class SeasonFilter(name: String) : CheckBoxFilterList(name, SEASON_LIST)
-    internal class StudioFilter(name: String) : CheckBoxFilterList(name, STUDIO_LIST)
+    internal class UrlFilter(
+        name: String,
+        val param: String,
+        vals: Array<Pair<String, String>>,
+    ) : QueryPartFilter(name, vals)
 
-    internal class StatusFilter(name: String) : QueryPartFilter(name, STATUS_LIST)
-    internal class TypeFilter(name: String) : QueryPartFilter(name, TYPE_LIST)
-    internal class OrderFilter(name: String) : QueryPartFilter(name, ORDER_LIST)
-
-    internal data class FilterSearchParams(
-        val genres: String = "",
-        val seasons: String = "",
-        val studios: String = "",
-        val status: String = "",
-        val type: String = "",
-        val order: String = "",
+    internal fun getFilterList() = AnimeFilterList(
+        UrlFilter("Urutkan", "sort", SORT_LIST),
+        UrlFilter("Tipe", "type", TYPE_LIST),
+        UrlFilter("Genre", "genre", GENRE_LIST),
+        // The site returns this year and everything after it
+        UrlFilter("Rilis sejak", "release", YEAR_LIST),
+        UrlFilter("Negara", "country", COUNTRY_LIST),
     )
 
-    internal fun getSearchParameters(filters: AnimeFilterList): FilterSearchParams {
-        if (filters.isEmpty()) return FilterSearchParams()
-        if (!filterInitialized()) return FilterSearchParams()
+    private val SORT_LIST = arrayOf(
+        "Terpopuler" to "view",
+        "Terbaru ditambahkan" to "created_at",
+        "Paling disukai" to "like_count",
+        "Rating tertinggi" to "vote_average",
+        "Tanggal rilis" to "release_date",
+        "Judul" to "title",
+    )
 
-        return FilterSearchParams(
-            filters.parseCheckbox<GenresFilter>(GENRES_LIST, "genre"),
-            filters.parseCheckbox<SeasonFilter>(SEASON_LIST, "season"),
-            filters.parseCheckbox<StudioFilter>(STUDIO_LIST, "studio"),
-            filters.asQueryPart<StatusFilter>(),
-            filters.asQueryPart<TypeFilter>(),
-            filters.asQueryPart<OrderFilter>(),
-        )
-    }
+    private val TYPE_LIST = arrayOf(
+        "Semua" to "",
+        "Movie" to "movie",
+        "TV Show" to "tv",
+    )
 
-    private fun getPairListByIndex(index: Int) = filterElements.getOrNull(index)
-        ?.select("ul > li, td > label")
-        ?.mapNotNull { element ->
-            val key = element.text()
-            val value = element.selectFirst("input")?.attr("value") ?: return@mapNotNull null
-            Pair(key, value)
-        }?.toTypedArray()
-        ?: arrayOf("" to "")
+    private val GENRE_LIST = arrayOf(
+        "Semua" to "",
+        "Action" to "1",
+        "Adventure" to "2",
+        "Comedy" to "4",
+        "Crime" to "5",
+        "Drama" to "7",
+        "Family" to "8",
+        "Fantasy" to "9",
+        "History" to "10",
+        "Horror" to "11",
+        "Music" to "12",
+        "Mystery" to "13",
+        "Romance" to "14",
+        "Science Fiction" to "15",
+        "TV Movie" to "16",
+        "Thriller" to "17",
+        "War" to "18",
+        "Western" to "19",
+    )
 
-    private val ORDER_LIST by lazy {
-        getPairListByIndex(0)
-            .filterNot { it.first.contains("Most favorite", true) }
-            .toTypedArray()
-    }
+    private val YEAR_LIST = arrayOf(
+        "Semua" to "",
+        "2026" to "2026",
+        "2025" to "2025",
+        "2024" to "2024",
+        "2023" to "2023",
+        "2022" to "2022",
+        "2021" to "2021",
+        "2020" to "2020",
+    )
 
-    private val STATUS_LIST by lazy { getPairListByIndex(1) }
-    private val TYPE_LIST by lazy { getPairListByIndex(2) }
-    private val GENRES_LIST by lazy { getPairListByIndex(3) }
-    private val SEASON_LIST by lazy { getPairListByIndex(4) }
-    private val STUDIO_LIST by lazy { getPairListByIndex(5) }
+    private val COUNTRY_LIST = arrayOf(
+        "Semua" to "",
+        "Argentina" to "10",
+        "Austria" to "14",
+        "Belgium" to "22",
+        "Brazil" to "31",
+        "Canada" to "41",
+        "China" to "48",
+        "Denmark" to "62",
+        "France" to "78",
+        "Germany" to "86",
+        "Italy" to "112",
+        "Japan" to "114",
+        "Mexico" to "146",
+        "Netherlands" to "160",
+        "Norway" to "173",
+        "Poland" to "187",
+        "Romania" to "191",
+        "Russia" to "192",
+        "South Korea" to "217",
+        "Spain" to "218",
+        "Sweden" to "224",
+        "Thailand" to "231",
+        "Turkey" to "238",
+        "United Kingdom" to "249",
+        "United States" to "250",
+    )
 }

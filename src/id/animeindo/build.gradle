@@ -3,7 +3,7 @@ ext {
     extClass = '.AnimeIndo'
     themePkg = 'animestream'
     baseUrl = 'https://animeindo.skin'
-    overrideVersionCode = 25
+    overrideVersionCode = 26
 }
 
 apply plugin: "kei.plugins.extension.legacy"
@@ -14,4 +14,10 @@ dependencies {
     implementation(project(":lib:streamtapeextractor"))
     implementation(project(":lib:youruploadextractor"))
     implementation(project(":lib:okruextractor"))
+    implementation(project(":lib:dailymotionextractor"))
+    implementation(project(":lib:doodextractor"))
+    implementation(project(":lib:filemoonextractor"))
+    implementation(project(":lib:streamwishextractor"))
+    implementation(project(":lib:vidguardextractor"))
+    implementation(project(":lib:vidhideextractor"))
 }

@@ -1,31 +1,33 @@
 package eu.kanade.tachiyomi.animeextension.id.animeindo
 
 import android.util.Log
+import aniyomi.lib.dailymotionextractor.DailymotionExtractor
+import aniyomi.lib.doodextractor.DoodExtractor
+import aniyomi.lib.filemoonextractor.FilemoonExtractor
 import aniyomi.lib.gdriveplayerextractor.GdrivePlayerExtractor
 import aniyomi.lib.mp4uploadextractor.Mp4uploadExtractor
 import aniyomi.lib.okruextractor.OkruExtractor
 import aniyomi.lib.streamtapeextractor.StreamTapeExtractor
+import aniyomi.lib.streamwishextractor.StreamWishExtractor
+import aniyomi.lib.vidguardextractor.VidGuardExtractor
+import aniyomi.lib.vidhideextractor.VidHideExtractor
 import aniyomi.lib.youruploadextractor.YourUploadExtractor
-import eu.kanade.tachiyomi.animeextension.id.animeindo.AnimeIndoFilters.GenresFilter
-import eu.kanade.tachiyomi.animeextension.id.animeindo.AnimeIndoFilters.OrderFilter
-import eu.kanade.tachiyomi.animeextension.id.animeindo.AnimeIndoFilters.SeasonFilter
-import eu.kanade.tachiyomi.animeextension.id.animeindo.AnimeIndoFilters.StatusFilter
-import eu.kanade.tachiyomi.animeextension.id.animeindo.AnimeIndoFilters.StudioFilter
-import eu.kanade.tachiyomi.animeextension.id.animeindo.AnimeIndoFilters.TypeFilter
-import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.multisrc.animestream.AnimeStream
-import eu.kanade.tachiyomi.multisrc.animestream.AnimeStreamFilters
 import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.network.awaitSuccess
 import keiyoushi.utils.parallelCatchingFlatMapBlocking
+import keiyoushi.utils.parseAs
+import keiyoushi.utils.toJsonRequestBody
 import keiyoushi.utils.useAsJsoup
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.Response
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
@@ -36,9 +38,6 @@ class AnimeIndo :
         "https://animeindo.skin",
     ) {
 
-    // ============================== Filters ============================== (fetch URL)
-    override val animeListUrl = "$baseUrl/browse"
-
     // ============================== Popular ===============================
     override fun popularAnimeRequest(page: Int) = GET("$baseUrl/browse?sort=view&page=$page")
 
@@ -47,29 +46,17 @@ class AnimeIndo :
 
     // =============================== Search ===============================
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
-        val params = AnimeIndoFilters.getSearchParameters(filters)
-        val multiString = buildString {
-            if (params.genres.isNotEmpty()) append(params.genres + "&")
-            if (params.seasons.isNotEmpty()) append(params.seasons + "&")
-            if (params.studios.isNotEmpty()) append(params.studios + "&")
-        }
-
-        val urlBuilder = baseUrl.toHttpUrl().newBuilder().apply {
-            addPathSegment("browse")
-            addQueryParameter("page", page.toString())
-            if (query.isNotBlank()) addQueryParameter("title", query)
-            if (params.status.isNotBlank()) addQueryParameter("status", params.status)
-            if (params.type.isNotBlank()) addQueryParameter("type", params.type)
-            if (params.order.isNotBlank()) addQueryParameter("order", params.order)
-        }
-        val url = urlBuilder.build().toString().let {
-            if (multiString.isNotBlank()) {
-                "$it&$multiString".removeSuffix("&")
-            } else {
-                it
+        // The site answers 404 to a slash or a percent sign in the search path
+        val search = query.replace(PATH_BREAKING_REGEX, " ").trim()
+        val url = baseUrl.toHttpUrl().newBuilder().apply {
+            if (search.isEmpty()) addPathSegment("browse") else addPathSegment("search").addPathSegment(search)
+            filters.filterIsInstance<AnimeIndoFilters.UrlFilter>().forEach {
+                val value = it.toQueryPart()
+                if (value.isNotEmpty()) addQueryParameter(it.param, value)
             }
-        }
-        return GET(url)
+            addQueryParameter("page", page.toString())
+        }.build()
+        return GET(url.toString())
     }
 
     override fun searchAnimeSelector() = "div.relative.group.overflow-hidden"
@@ -84,21 +71,9 @@ class AnimeIndo :
     override fun searchAnimeNextPageSelector() = "button[dusk=nextPage]"
 
     // ============================== Filters ===============================
-    override val filtersSelector = "div.filtersearch tbody > tr:not(:has(td.filter_title:contains(Search))) > td.filter_act"
+    override val fetchFilters = false
 
-    override fun getFilterList(): AnimeFilterList = if (AnimeStreamFilters.filterInitialized() && AnimeStreamFilters.filterElements.isNotEmpty()) {
-        AnimeFilterList(
-            OrderFilter(orderFilterText),
-            StatusFilter(statusFilterText),
-            TypeFilter(typeFilterText),
-            AnimeFilter.Separator(),
-            GenresFilter(genresFilterText),
-            SeasonFilter(seasonsFilterText),
-            StudioFilter(studioFilterText),
-        )
-    } else {
-        AnimeFilterList(AnimeFilter.Header(filtersMissingWarning))
-    }
+    override fun getFilterList(): AnimeFilterList = AnimeIndoFilters.getFilterList()
 
     // =========================== Anime Details ============================
     // Site was redesigned (Laravel/Livewire + Tailwind); none of the AnimeStream
@@ -113,8 +88,11 @@ class AnimeIndo :
     // No "Status"/"Studio" field exists anywhere on the current detail page.
     override fun animeDetailsParse(document: Document): SAnime = SAnime.create().apply {
         setUrlWithoutDomain(document.location())
-        title = document.selectFirst("h1")!!.text()
-        thumbnail_url = document.selectFirst("meta[property=og:image]")?.attr("content")
+        val heading = document.selectFirst("h1")!!
+        title = heading.text()
+        // og:image is a wide backdrop, the poster stands next to the title
+        thumbnail_url = heading.parent()?.previousElementSibling()?.selectFirst("img")?.getImageUrl()
+            ?: document.selectFirst("meta[property=og:image]")?.attr("content")
         genre = document.select("a[href*=/genre/]").eachText().joinToString()
         description = document.selectFirst("p.text-gray-400.mt-3")?.text()
         status = SAnime.UNKNOWN
@@ -131,17 +109,43 @@ class AnimeIndo :
 
     override fun episodeListParse(response: Response): List<SEpisode> {
         val document = response.useAsJsoup()
-        val episodes = document.select(episodeListSelector()).map(::episodeFromElement).asReversed()
-        if (episodes.isNotEmpty()) return episodes
-
         // Movies have no episode cards: their own page holds the player.
-        return listOf(
-            SEpisode.create().apply {
-                setUrlWithoutDomain(document.location())
-                name = "Movie"
-                episode_number = 1F
-            },
-        )
+        if (document.selectFirst(WATCH_SELECTOR) != null) {
+            return listOf(
+                SEpisode.create().apply {
+                    setUrlWithoutDomain(document.location())
+                    name = "Movie"
+                    episode_number = 1F
+                },
+            )
+        }
+
+        // The page only holds the first season.
+        val seasons = document.select("button[wire:click^=updateSeason]")
+        val pages = if (seasons.size > 1) getSeasonPages(document, seasons) else listOf(document)
+        return pages.flatMap { it.select(episodeListSelector()) }.map(::episodeFromElement).asReversed()
+    }
+
+    private fun getSeasonPages(document: Document, seasons: List<Element>): List<Document> {
+        val snapshot = document.selectFirst("[wire:snapshot*=season-component]")!!.attr("wire:snapshot")
+        val components = seasons.map { season ->
+            val id = season.attr("wire:click").substringAfter("'").substringBefore("'")
+            LivewireComponentDto(
+                snapshot = snapshot,
+                updates = emptyMap(),
+                calls = listOf(LivewireCallDto(path = "", method = "updateSeason", params = listOf(id))),
+            )
+        }
+        val token = document.selectFirst("meta[name=csrf-token]")!!.attr("content")
+        val livewireHeaders = headers.newBuilder()
+            .set("Referer", "$baseUrl/")
+            .set("X-Livewire", "")
+            .build()
+        val body = LivewireRequestDto(token, components).toJsonRequestBody()
+        return client.newCall(POST("$baseUrl/livewire/update", livewireHeaders, body)).execute()
+            .parseAs<LivewireResponseDto>()
+            .components
+            .map { Jsoup.parseBodyFragment(it.effects.html, baseUrl) }
     }
 
     override fun episodeFromElement(element: Element) = SEpisode.create().apply {
@@ -160,10 +164,16 @@ class AnimeIndo :
     private val streamTapeExtractor by lazy { StreamTapeExtractor(client) }
     private val yourUploadExtractor by lazy { YourUploadExtractor(client) }
     private val okruExtractor by lazy { OkruExtractor(client) }
+    private val dailymotionExtractor by lazy { DailymotionExtractor(client, headers) }
+    private val doodExtractor by lazy { DoodExtractor(client) }
+    private val filemoonExtractor by lazy { FilemoonExtractor(client) }
+    private val streamWishExtractor by lazy { StreamWishExtractor(client, headers) }
+    private val vidGuardExtractor by lazy { VidGuardExtractor(client) }
+    private val vidHideExtractor by lazy { VidHideExtractor(client, headers) }
 
     override fun videoListParse(response: Response): List<Video> {
         val document = response.useAsJsoup()
-        val servers = document.select("[wire:snapshot*=watch-component]")
+        val servers = document.select(WATCH_SELECTOR)
             .firstOrNull()
             ?.attr("wire:snapshot")
             ?.let { SERVER_REGEX.findAll(it).map { m -> m.groupValues[1] to m.groupValues[2].replace("\\/", "/") }.toList() }
@@ -173,7 +183,8 @@ class AnimeIndo :
             val embed = client.newCall(GET(embedUrl, headers)).awaitSuccess().useAsJsoup()
             val source = embed.selectFirst("video source[src]")?.attr("abs:src")
             if (source != null) {
-                listOf(Video(source, label, source, headers))
+                val quality = QUALITY_REGEX.find(source)?.value?.takeIf { it !in label }
+                listOf(Video(source, listOfNotNull(label, quality).joinToString(" - "), source, headers))
             } else {
                 val iframe = embed.selectFirst("iframe[src]")?.attr("abs:src") ?: return@parallelCatchingFlatMapBlocking emptyList()
                 getVideoList(iframe, label.lowercase())
@@ -190,6 +201,18 @@ class AnimeIndo :
             url.contains("yourupload") || contains("yourupload") -> yourUploadExtractor.videoFromUrl(url, headers)
 
             url.contains("ok.ru") -> okruExtractor.videosFromUrl(url)
+
+            url.contains("dailymotion") -> dailymotionExtractor.videosFromUrl(url)
+
+            DOOD_HOSTS.any { it in url } -> doodExtractor.videosFromUrl(url)
+
+            FILEMOON_HOSTS.any { it in url } -> filemoonExtractor.videosFromUrl(url, "Byse - ")
+
+            STREAMWISH_HOSTS.any { it in url } -> streamWishExtractor.videosFromUrl(url)
+
+            VIDGUARD_HOSTS.any { it in url } -> vidGuardExtractor.videosFromUrl(url)
+
+            url.contains("vidhide") -> vidHideExtractor.videosFromUrl(url)
 
             contains("gdrive") -> {
                 val gdriveUrl = when {
@@ -208,6 +231,15 @@ class AnimeIndo :
     }
 
     companion object {
+        private const val WATCH_SELECTOR = "[wire:snapshot*=watch-component]"
+
+        private val DOOD_HOSTS = listOf("dood", "d0o0d", "myvidplay", "playmogo")
+        private val FILEMOON_HOSTS = listOf("byse", "filemoon", "sunrong")
+        private val STREAMWISH_HOSTS = listOf("streamwish", "obeywish", "ghbrisk")
+        private val VIDGUARD_HOSTS = listOf("vidguard", "listeamed")
+
+        private val PATH_BREAKING_REGEX = Regex("[/%]+")
+        private val QUALITY_REGEX = Regex("""\d{3,4}p""")
         private val SERVER_REGEX = Regex("""\{"label":"([^"]+)","type":"[^"]*","link":"([^"]+)"\}""")
     }
 }
