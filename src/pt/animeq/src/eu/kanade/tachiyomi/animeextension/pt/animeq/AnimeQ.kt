@@ -61,6 +61,9 @@ class AnimeQ :
     }
 
     // =========================== Anime Details ============================
+    // The "all episodes" link of an episode page, its parent has to be the link itself.
+    override val animeMenuSelector = "div.pag_episodes div.aq-nav-all > a[href] > span.aq-nav-icon"
+
     override val additionalInfoSelector = "div.wp-content"
 
     override fun Document.getDescription(): String = select("$additionalInfoSelector p")
@@ -115,27 +118,50 @@ class AnimeQ :
     // ============================ Video Links =============================
     override fun videoListParse(response: Response): List<Video> {
         val document = response.useAsJsoup()
-        val players = document.select("ul#playeroptionsul li")
-        return players.parallelCatchingFlatMapBlocking(::getPlayerVideos)
+        val sources = document.select("div.animeq-player__source")
+        if (sources.isEmpty()) {
+            // Movie pages still use the player options.
+            return document.select("ul#playeroptionsul li")
+                .parallelCatchingFlatMapBlocking(::getPlayerVideos)
+                .ensureNotEmpty()
+        }
+
+        return sources.parallelCatchingFlatMapBlocking { source ->
+            val index = source.attr("data-animeq-source")
+            val name = document.selectFirst("button[data-animeq-switch=$index]")
+                ?.attr("data-source-name").orEmpty().toQuality()
+
+            val videoUrl = source.selectFirst("video > source[src]")?.attr("abs:src")
+                ?: source.selectFirst("[data-video-src]")?.attr("abs:data-video-src")
+            if (videoUrl != null) {
+                listOf(Video(videoUrl, name, videoUrl, headers))
+            } else {
+                getVideosFromUrl(source.selectFirst("iframe[src]")!!.attr("abs:src"), name)
+            }
+        }.ensureNotEmpty()
     }
+
+    private fun List<Video>.ensureNotEmpty() = ifEmpty { throw Exception("Nenhum vídeo disponível neste episódio") }
 
     private val bloggerExtractor by lazy { BloggerExtractor(client) }
     private val universalExtractor by lazy { UniversalExtractor(client) }
 
     private suspend fun getPlayerVideos(player: Element): List<Video> {
-        val name = player.selectFirst("span.title")?.text()
-            ?.run {
-                when (this.uppercase()) {
-                    "SD" -> "360p"
-                    "HD" -> "720p"
-                    "SD/HD", "SD / HD" -> "720p"
-                    "FHD", "FULLHD", "FULLHD / HLS" -> "1080p"
-                    else -> this
-                }
-            } ?: "Player"
+        val name = player.selectFirst("span.title")?.text().orEmpty().toQuality()
+        return getVideosFromUrl(getPlayerUrl(player), name)
+    }
 
-        val url = getPlayerUrl(player)
-        if (url.isEmpty() || !url.startsWith("http")) return emptyList()
+    private fun String.toQuality() = when (uppercase()) {
+        "" -> "Player"
+        "SD" -> "360p"
+        "HD" -> "720p"
+        "SD/HD", "SD / HD" -> "720p"
+        "FHD", "FULLHD", "FULLHD / HLS" -> "1080p"
+        else -> this
+    }
+
+    private suspend fun getVideosFromUrl(url: String, name: String): List<Video> {
+        if (!url.startsWith("http")) return emptyList()
 
         val videos = when {
             "blogger.com" in url -> bloggerExtractor.videosFromUrl(url, headers)
