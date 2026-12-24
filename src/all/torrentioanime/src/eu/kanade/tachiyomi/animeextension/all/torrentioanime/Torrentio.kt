@@ -12,6 +12,8 @@ import eu.kanade.tachiyomi.animeextension.all.torrentioanime.dto.AniZipResponse
 import eu.kanade.tachiyomi.animeextension.all.torrentioanime.dto.AnilistMeta
 import eu.kanade.tachiyomi.animeextension.all.torrentioanime.dto.AnilistMetaLatest
 import eu.kanade.tachiyomi.animeextension.all.torrentioanime.dto.DetailsById
+import eu.kanade.tachiyomi.animeextension.all.torrentioanime.dto.EpisodeList
+import eu.kanade.tachiyomi.animeextension.all.torrentioanime.dto.KitsuMappings
 import eu.kanade.tachiyomi.animeextension.all.torrentioanime.dto.StreamDataTorrent
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
@@ -184,17 +186,10 @@ class Torrentio :
 
         if (query.startsWith(PREFIX_SEARCH)) {
             val id = query.removePrefix(PREFIX_SEARCH)
-            return client.newCall(GET("$baseUrl/anime/$id"))
-                .awaitSuccess()
-                .use(::searchAnimeByIdParse)
+            return AnimesPage(listOf(getAnimeDetails(SAnime.create().apply { url = id })), false)
         }
 
         return super.getSearchAnime(page, query, filters)
-    }
-
-    private fun searchAnimeByIdParse(response: Response): AnimesPage {
-        val details = animeDetailsParse(response)
-        return AnimesPage(listOf(details), false)
     }
 
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
@@ -232,7 +227,7 @@ class Torrentio :
 
             if (params.status.isNotBlank()) {
                 putJsonArray("status") {
-                    params.status.forEach { add(it.toString()) }
+                    add(params.status)
                 }
             }
         }
@@ -250,16 +245,18 @@ class Torrentio :
 
     // =========================== Anime Details ============================
 
+    override fun getAnimeUrl(anime: SAnime): String = "https://anilist.co/anime/${anime.url}"
+
     override fun animeDetailsParse(response: Response): SAnime = throw UnsupportedOperationException()
 
     override suspend fun getAnimeDetails(anime: SAnime): SAnime {
         val variables = """{"id": ${anime.url}}"""
 
-        val metaData = runCatching {
-            json.decodeFromString<DetailsById>(client.newCall(makeGraphQLRequest(getDetailsQuery(), variables)).awaitSuccess().bodyString())
-        }.getOrNull()?.data?.media
+        val metaData = json.decodeFromString<DetailsById>(client.newCall(makeGraphQLRequest(getDetailsQuery(), variables)).awaitSuccess().bodyString())
+            .data?.media
+            ?: throw Exception("AniList has no entry for this title")
 
-        anime.title = metaData?.title?.let { title ->
+        anime.title = metaData.title?.let { title ->
             when (preferences.getString(PREF_TITLE_KEY, "romaji")) {
                 "romaji" -> title.romaji
                 "english" -> (metaData.title.english?.takeIf { it.isNotBlank() } ?: metaData.title.romaji).toString()
@@ -268,11 +265,11 @@ class Torrentio :
             }
         } ?: ""
 
-        anime.thumbnail_url = metaData?.coverImage?.extraLarge
+        anime.thumbnail_url = metaData.coverImage?.extraLarge
 
         anime.description = buildString {
             append(
-                metaData?.description?.let {
+                metaData.description?.let {
                     Jsoup.parseBodyFragment(
                         it.replace("<br>\n", "br2n")
                             .replace("<br>", "br2n")
@@ -281,14 +278,14 @@ class Torrentio :
                 },
             )
             append("\n\n")
-            if (!(metaData?.season == null && metaData?.seasonYear == null)) {
+            if (!(metaData.season == null && metaData.seasonYear == null)) {
                 append("Release: ${ metaData.season ?: ""} ${ metaData.seasonYear ?: ""}")
             }
-            metaData?.format?.let { append("\nType: ${metaData.format}") }
-            metaData?.episodes?.let { append("\nTotal Episode Count: ${metaData.episodes}") }
+            metaData.format?.let { append("\nType: ${metaData.format}") }
+            metaData.episodes?.let { append("\nTotal Episode Count: ${metaData.episodes}") }
         }.trim()
 
-        anime.status = when (metaData?.status) {
+        anime.status = when (metaData.status) {
             "RELEASING" -> SAnime.ONGOING
             "FINISHED" -> SAnime.COMPLETED
             "HIATUS" -> SAnime.ON_HIATUS
@@ -297,9 +294,9 @@ class Torrentio :
         }
 
         // Extracting tags, genres, and studios
-        val tagsList = metaData?.tags?.mapNotNull { it.name } ?: emptyList()
-        val genresList = metaData?.genres ?: emptyList()
-        val studiosList = metaData?.studios?.nodes?.mapNotNull { it.name } ?: emptyList()
+        val tagsList = metaData.tags?.mapNotNull { it.name } ?: emptyList()
+        val genresList = metaData.genres ?: emptyList()
+        val studiosList = metaData.studios?.nodes?.mapNotNull { it.name } ?: emptyList()
 
         anime.genre = (tagsList + genresList).toSet().sorted().joinToString()
         anime.author = studiosList.sorted().joinToString()
@@ -314,8 +311,31 @@ class Torrentio :
         val responseString = response.body.string()
         val aniZipResponse = json.decodeFromString<AniZipResponse>(responseString)
 
+        // ani.zip often lacks the Kitsu ID, the episodes or both for newer entries.
+        val kitsuId = aniZipResponse.mappings?.kitsuId?.toString()
+            ?: response.request.url.queryParameter("anilist_id")?.let(::fetchKitsuId)
+            ?: throw Exception("No Kitsu id is known for this title yet, so there are no episodes to list")
+
+        if (aniZipResponse.episodes.isNullOrEmpty()) {
+            return kitsuEpisodeList(kitsuId)
+        }
+
         return when (aniZipResponse.mappings?.type) {
-            "TV", "ONA", "OVA" -> {
+            "MOVIE" -> {
+                val dateUpload = aniZipResponse.episodes["1"]?.airDate.let(DATE_FORMATTER::tryParse)
+
+                listOf(
+                    SEpisode.create().apply {
+                        episode_number = 1.0F
+                        url = "/stream/movie/kitsu:$kitsuId.json"
+                        name = "Movie"
+                        date_upload = dateUpload
+                    },
+                ).reversed()
+            }
+
+            // TV, ONA, OVA, SPECIAL and so on
+            else -> {
                 aniZipResponse.episodes
                     ?.let { episodes ->
                         if (preferences.getBoolean(UPCOMING_EP_KEY, UPCOMING_EP_DEFAULT)) {
@@ -335,33 +355,66 @@ class Torrentio :
 
                         SEpisode.create().apply {
                             episode_number = episodeNumber
-                            url = "/stream/series/kitsu:${aniZipResponse.mappings.kitsuId}:${String.format(Locale.ENGLISH, "%.0f", episodeNumber)}.json"
+                            url = "/stream/series/kitsu:$kitsuId:${String.format(Locale.ENGLISH, "%.0f", episodeNumber)}.json"
                             date_upload = episode?.airDate.let(DATE_FORMATTER::tryParse)
                             name = if (title == null) "Episode ${episode?.episode}" else "Episode ${episode.episode}: $title"
                             scanlator = episode?.airDate.let(DATE_FORMATTER::tryParse).takeIf { it > System.currentTimeMillis() }?.let { "Upcoming" } ?: ""
                         }
                     }.orEmpty().reversed()
             }
-
-            "MOVIE" -> {
-                val dateUpload = if (!aniZipResponse.episodes.isNullOrEmpty()) {
-                    aniZipResponse.episodes["1"]?.airDate.let(DATE_FORMATTER::tryParse)
-                } else {
-                    0L
-                }
-
-                listOf(
-                    SEpisode.create().apply {
-                        episode_number = 1.0F
-                        url = "/stream/movie/kitsu:${aniZipResponse.mappings.kitsuId}.json"
-                        name = "Movie"
-                        date_upload = dateUpload
-                    },
-                ).reversed()
-            }
-
-            else -> emptyList()
         }
+    }
+
+    private fun fetchKitsuId(anilistId: String): String? {
+        val url = "https://kitsu.io/api/edge/mappings".toHttpUrl().newBuilder()
+            .addQueryParameter("filter[externalSite]", "anilist/anime")
+            .addQueryParameter("filter[externalId]", anilistId)
+            .addQueryParameter("include", "item")
+            .build()
+
+        return client.newCall(GET(url)).execute().use { response ->
+            if (!response.isSuccessful) return null
+            json.decodeFromString<KitsuMappings>(response.body.string())
+                .data.firstOrNull()?.relationships?.item?.data?.id
+        }
+    }
+
+    private fun kitsuEpisodeList(kitsuId: String): List<SEpisode> {
+        val meta = client.newCall(GET("https://anime-kitsu.strem.fun/meta/anime/kitsu:$kitsuId.json")).execute().use { response ->
+            if (!response.isSuccessful) throw Exception("Kitsu episode list failed: HTTP ${response.code}")
+            json.decodeFromString<EpisodeList>(response.body.string()).meta
+        } ?: return emptyList()
+
+        if (meta.type == "movie") {
+            return listOf(
+                SEpisode.create().apply {
+                    episode_number = 1.0F
+                    url = "/stream/movie/kitsu:$kitsuId.json"
+                    name = "Movie"
+                    date_upload = meta.videos?.firstOrNull()?.released.let(DATE_FORMATTER::tryParse)
+                },
+            )
+        }
+
+        val showUpcoming = preferences.getBoolean(UPCOMING_EP_KEY, UPCOMING_EP_DEFAULT)
+
+        return meta.videos.orEmpty().mapNotNull { video ->
+            val number = video.episode?.takeIf { video.season != 0 } ?: return@mapNotNull null
+            val dateUpload = video.released.let(DATE_FORMATTER::tryParse)
+            val isUpcoming = dateUpload > System.currentTimeMillis()
+
+            if (isUpcoming && !showUpcoming) return@mapNotNull null
+
+            SEpisode.create().apply {
+                episode_number = number.toFloat()
+                url = "/stream/series/kitsu:$kitsuId:$number.json"
+                date_upload = dateUpload
+                name = video.title?.takeIf { it.isNotBlank() && it != "Episode $number" }
+                    ?.let { "Episode $number: $it" }
+                    ?: "Episode $number"
+                scanlator = if (isUpcoming) "Upcoming" else ""
+            }
+        }.reversed()
     }
 
     // ============================ Video Links =============================
@@ -397,7 +450,7 @@ class Torrentio :
                             ).show()
                         }
                     }
-                    throw UnsupportedOperationException()
+                    throw Exception("Debrid token missing, enter it in the extension settings")
                 }
 
                 !token.isNullOrBlank() && debridProvider != "none" -> append("$debridProvider=$token|")
@@ -437,7 +490,7 @@ class Torrentio :
             udp://tracker.torrent.eu.org:451/announce,
             udp://valakas.rollo.dnsabr.com:2710/announce,
             udp://www.torrent.eu.org:451/announce,
-            ${fetchTrackers().split("\n").joinToString(",")}
+            ${if (debridProvider == "none") fetchTrackers().split("\n").joinToString(",") else ""}
         """.trimIndent()
 
         return streamList.streams?.map { stream ->
@@ -449,7 +502,7 @@ class Torrentio :
                     stream.url ?: ""
                 }
             Video(urlOrHash, ((stream.name?.replace("Torrentio\n", "") ?: "") + "\n" + stream.title), urlOrHash)
-        }.orEmpty()
+        }.orEmpty().ifEmpty { throw Exception("No streams found, check the provider, language and quality settings") }
     }
 
     private val codecPreferences
@@ -489,16 +542,15 @@ class Torrentio :
         else -> "other"
     }
 
-    private fun fetchTrackers(): String {
-        val request = Request.Builder()
-            .url("https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt")
-            .build()
+    private var trackers: String? = null
 
-        client.newCall(request).execute().use { response ->
+    // Only adds to the built-in trackers, so a failure here must not hide the streams
+    private fun fetchTrackers(): String = trackers ?: runCatching {
+        client.newCall(GET("https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt")).execute().use { response ->
             if (!response.isSuccessful) throw Exception("Unexpected code $response")
-            return response.body.string().trim()
+            response.body.string().trim()
         }
-    }
+    }.onSuccess { trackers = it }.getOrDefault("")
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         // Debrid provider
