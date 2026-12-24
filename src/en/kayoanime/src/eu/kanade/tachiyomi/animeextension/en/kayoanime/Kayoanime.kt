@@ -16,9 +16,15 @@ import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.util.asJsoup
 import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.parallelFlatMapBlocking
 import keiyoushi.utils.parseAs
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -30,6 +36,7 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import uy.kohesive.injekt.injectLazy
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentSkipListSet
 
 class Kayoanime :
     ParsedAnimeHttpSource(),
@@ -126,7 +133,7 @@ class Kayoanime :
 
     override fun popularAnimeFromElement(element: Element): SAnime = SAnime.create().apply {
         setUrlWithoutDomain(element.selectFirst("a")!!.attr("href"))
-        thumbnail_url = element.selectFirst("img[src]")?.attr("src") ?: ""
+        thumbnail_url = element.selectFirst("img")?.let { it.attr("data-src").ifEmpty { it.attr("src") } }
         title = element.selectFirst("h2.post-title")!!.text().substringBefore(" Episode")
     }
 
@@ -140,7 +147,7 @@ class Kayoanime :
 
     override fun latestUpdatesFromElement(element: Element): SAnime = SAnime.create().apply {
         setUrlWithoutDomain(element.selectFirst("a")!!.attr("href"))
-        thumbnail_url = element.selectFirst("img[src]")?.attr("src") ?: ""
+        thumbnail_url = element.selectFirst("img")?.let { it.attr("data-src").ifEmpty { it.attr("src") } }
         title = element.selectFirst("a.post-title")!!.text().substringBefore(" Episode")
     }
 
@@ -162,9 +169,9 @@ class Kayoanime :
 
             return when {
                 query.isNotBlank() -> {
-                    val cleanQuery = query.replace(" ", "+")
-                    currentReferer = "$baseUrl?s=$cleanQuery"
-                    GET("$baseUrl?s=$cleanQuery")
+                    val url = baseUrl.toHttpUrl().newBuilder().addQueryParameter("s", query).build().toString()
+                    currentReferer = url
+                    GET(url)
                 }
 
                 genreFilter.state != 0 -> {
@@ -283,22 +290,64 @@ class Kayoanime :
     override fun episodeListParse(response: Response): List<SEpisode> {
         val document = response.asJsoup()
         val episodeList = mutableListOf<SEpisode>()
+        val problems = ConcurrentSkipListSet<String>()
 
-        fun traverseFolder(url: String, path: String, recursionDepth: Int = 0) {
-            if (recursionDepth == MAX_RECURSION_DEPTH) return
+        fun traverseFolder(url: String, path: String, recursionDepth: Int = 0): List<SEpisode> {
+            if (recursionDepth == MAX_RECURSION_DEPTH) return emptyList()
 
-            val folderId = url.substringAfter("/folders/")
+            val folderEpisodes = mutableListOf<SEpisode>()
+            val folderId = url.substringAfter("/folders/").substringBefore("?")
             val driveHeaders = headers.newBuilder()
                 .add("Accept", "*/*")
-                .add("Connection", "keep-alive")
                 .add("Cookie", getCookie("https://drive.google.com"))
-                .add("Host", "drive.google.com")
                 .build()
 
-            val driveDocument = client.newCall(
+            val driveResponse = client.newCall(
                 GET(url, headers = driveHeaders),
-            ).execute().asJsoup()
-            if (driveDocument.selectFirst("title:contains(Error 404 \\(Not found\\))") != null) return
+            ).execute()
+            // Google translates the title of its error page, only the code is reliable
+            if (driveResponse.code == 404) {
+                driveResponse.close()
+                problems.add(DELETED_FOLDER)
+                return emptyList()
+            }
+            val driveDocument = driveResponse.asJsoup()
+            val sapisid = client.cookieJar.loadForRequest("https://drive.google.com".toHttpUrl()).firstOrNull {
+                it.name == "SAPISID" || it.name == "__Secure-3PAPISID"
+            }?.value ?: ""
+
+            fun addItems(items: List<GDrivePostResponse.ResponseItem>) {
+                items.forEachIndexed { index, it ->
+                    if (it.mimeType.startsWith("video")) {
+                        val size = it.fileSize?.toLongOrNull()?.let { formatBytes(it) }
+                        val pathName = path.trimInfo()
+
+                        folderEpisodes.add(
+                            SEpisode.create().apply {
+                                name = if (preferences.trimEpisodeName) it.title.trimInfo() else it.title
+                                this.url = "https://drive.google.com/uc?id=${it.id}"
+                                episode_number = ITEM_NUMBER_REGEX.find(it.title.trimInfo())?.groupValues?.get(1)?.toFloatOrNull() ?: index.toFloat()
+                                date_upload = -1L
+                                scanlator = listOfNotNull(size, "/$pathName").joinToString(" • ")
+                            },
+                        )
+                    }
+                    if (it.mimeType.endsWith(".folder")) {
+                        folderEpisodes += traverseFolder(
+                            "https://drive.google.com/drive/folders/${it.id}",
+                            "$path/${it.title}",
+                            recursionDepth + 1,
+                        )
+                    }
+                }
+            }
+
+            // Drive's API only answers signed-in users, but the page of a public folder has the list of files
+            if (sapisid.isEmpty()) {
+                val items = listFolderFromPage(driveDocument, folderId)
+                if (items == null) problems.add(PRIVATE_FOLDER) else addItems(items)
+                return folderEpisodes
+            }
 
             val keyScript = driveDocument.select("script").first { script ->
                 KEY_REGEX.find(script.data()) != null
@@ -309,9 +358,6 @@ class Kayoanime :
                 KEY_REGEX.find(script.data()) != null
             }.data()
             val driveVersion = VERSION_REGEX.find(versionScript)?.groupValues?.get(1) ?: ""
-            val sapisid = client.cookieJar.loadForRequest("https://drive.google.com".toHttpUrl()).firstOrNull {
-                it.name == "SAPISID" || it.name == "__Secure-3PAPISID"
-            }?.value ?: ""
 
             var pageToken: String? = ""
             while (pageToken != null) {
@@ -348,52 +394,33 @@ class Kayoanime :
                 }
 
                 if (parsed.items == null) throw Exception("Failed to load items, please log in to google drive through webview")
-                parsed.items.forEachIndexed { index, it ->
-                    if (it.mimeType.startsWith("video")) {
-                        val size = it.fileSize?.toLongOrNull()?.let { formatBytes(it) }
-                        val pathName = path.trimInfo()
-
-                        episodeList.add(
-                            SEpisode.create().apply {
-                                name = if (preferences.trimEpisodeName) it.title.trimInfo() else it.title
-                                this.url = "https://drive.google.com/uc?id=${it.id}"
-                                episode_number = ITEM_NUMBER_REGEX.find(it.title.trimInfo())?.groupValues?.get(1)?.toFloatOrNull() ?: index.toFloat()
-                                date_upload = -1L
-                                scanlator = "$size • /$pathName"
-                            },
-                        )
-                    }
-                    if (it.mimeType.endsWith(".folder")) {
-                        traverseFolder(
-                            "https://drive.google.com/drive/folders/${it.id}",
-                            "$path/${it.title}",
-                            recursionDepth + 1,
-                        )
-                    }
-                }
+                addItems(parsed.items)
 
                 pageToken = parsed.nextPageToken
             }
+            return folderEpisodes
         }
 
         document.select("div.toggle:has(> div.toggle-content > a[href*=drive.google.com])").distinctBy { t ->
             getVideoPathsFromElement(t)
-        }.forEach { season ->
-            season.select("a[href*=drive.google.com]").distinctBy { it.text() }.forEach {
-                val url = it.selectFirst("a[href*=drive.google.com]")!!.attr("href").substringBeforeLast("?usp=shar")
-                traverseFolder(url, getVideoPathsFromElement(season) + " " + it.text())
-            }
-        }
+        }.flatMap { season ->
+            season.select("a[href*=drive.google.com]").distinctBy { it.attr("href") }.map { season to it }
+        }.parallelFlatMapBlocking { (season, it) ->
+            val url = it.attr("href").substringBeforeLast("?usp=shar")
+            traverseFolder(url, getVideoPathsFromElement(season) + " " + it.text())
+        }.also(episodeList::addAll)
 
         val noRedirectClient = client.newBuilder().followRedirects(false).build()
         val indexExtractor = DriveIndexExtractor(client, headers)
-        document.select("div.toggle:has(> div.toggle-content > a[href*=tinyurl.com])").forEach { season ->
-            season.select("a[href*=tinyurl.com]").forEach {
-                val url = it.selectFirst("a[href*=tinyurl.com]")!!.attr("href")
-                val redirected = noRedirectClient.newCall(GET(url)).execute()
-                redirected.headers["location"]?.let { location ->
-                    val host = location.toHttpUrl().host
-                    if (host.contains("workers.dev")) {
+        document.select("div.toggle:has(> div.toggle-content > a[href*=tinyurl.com])").flatMap { season ->
+            season.select("a[href*=tinyurl.com]").map { season to it }
+        }.distinctBy { (_, it) -> it.attr("href") }.forEach { (season, it) ->
+            val redirected = noRedirectClient.newCall(GET(it.attr("href"))).execute().also(Response::close)
+            redirected.headers["location"]?.let { location ->
+                val host = location.toHttpUrl().host
+                if (host.contains("workers.dev")) {
+                    // An index that is down must not hide the episodes of the other folders
+                    try {
                         episodeList.addAll(
                             indexExtractor.getEpisodesFromIndex(
                                 location,
@@ -401,20 +428,64 @@ class Kayoanime :
                                 preferences.trimEpisodeName,
                             ),
                         )
+                    } catch (e: Exception) {
+                        problems.add("The file index of the site does not work: ${e.message}")
                     }
+                }
 
-                    if (host.contains("slogoanime")) {
-                        val document = client.newCall(GET(location)).execute().asJsoup()
-                        document.select("a[href*=drive.google.com]").distinctBy { it.text() }.forEach {
-                            val url = it.selectFirst("a[href*=drive.google.com]")!!.attr("href").substringBeforeLast("?usp=shar")
-                            traverseFolder(url, getVideoPathsFromElement(season) + " " + it.text())
-                        }
+                if (host.contains("slogoanime")) {
+                    val document = client.newCall(GET(location)).execute().asJsoup()
+                    document.select("a[href*=drive.google.com]").distinctBy { it.text() }.forEach {
+                        val url = it.attr("href").substringBeforeLast("?usp=shar")
+                        episodeList.addAll(traverseFolder(url, getVideoPathsFromElement(season) + " " + it.text()))
                     }
                 }
             }
         }
 
+        if (episodeList.isEmpty()) {
+            throw Exception(problems.joinToString(". ").ifEmpty { "The site has no download link for this entry at the moment" })
+        }
+
         return episodeList.reversed()
+    }
+
+    // The list is a JSON array inside a JavaScript string, a private folder shows the login page instead
+    private fun listFolderFromPage(document: Document, folderId: String): List<GDrivePostResponse.ResponseItem>? {
+        val script = document.selectFirst("script:containsData(_DRIVE_ivd)")?.data() ?: return null
+        val data = script.substringAfter("_DRIVE_ivd'] = '").substringBefore("';")
+            .replace(JS_ESCAPE_REGEX) {
+                val hex = it.groupValues[1].ifEmpty { it.groupValues[2] }
+                when {
+                    hex.isNotEmpty() -> hex.toInt(16).toChar().toString()
+                    it.groupValues[3] == "n" -> "\n"
+                    else -> it.groupValues[3]
+                }
+            }
+
+        val files = json.parseToJsonElement(data).jsonArray[0] as? JsonArray ?: return emptyList()
+        val items = files.map {
+            val file = it.jsonArray
+            GDrivePostResponse.ResponseItem(
+                id = file[0].jsonPrimitive.content,
+                title = file[2].jsonPrimitive.content,
+                mimeType = file[3].jsonPrimitive.content,
+                fileSize = (file.getOrNull(13) as? JsonPrimitive)?.contentOrNull,
+            )
+        }
+        if (items.size < PAGE_LIST_LIMIT) return items
+
+        // The page stops at 50 files, the view for embedding has all of them but without their size
+        val ids = items.map { it.id }
+        val allItems = client.newCall(GET("https://drive.google.com/embeddedfolderview?id=$folderId", headers)).execute().asJsoup()
+            .select("div.flip-entry").map {
+                GDrivePostResponse.ResponseItem(
+                    id = it.id().removePrefix("entry-"),
+                    title = it.selectFirst("div.flip-entry-title")!!.text(),
+                    mimeType = it.selectFirst("div.flip-entry-list-icon img")!!.attr("src").substringAfter("/type/").substringBefore("+shared"),
+                )
+            }
+        return items + allItems.filter { it.id !in ids }
     }
 
     private fun getVideoPathsFromElement(element: Element): String = element.selectFirst("h3")!!.text()
@@ -553,9 +624,14 @@ class Kayoanime :
         private val KEY_REGEX = """"(\w{39})"""".toRegex()
         private val VERSION_REGEX = """"([^"]+web-frontend[^"]+)"""".toRegex()
         private val JSON_REGEX = """(?:)\s*(\{(.+)\})\s*(?:)""".toRegex(RegexOption.DOT_MATCHES_ALL)
+        private val JS_ESCAPE_REGEX = """\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|(.))""".toRegex()
         private const val BOUNDARY = "=====vc17a3rwnndj====="
 
         private const val MAX_RECURSION_DEPTH = 2
+        private const val PAGE_LIST_LIMIT = 50
+
+        private const val PRIVATE_FOLDER = "Private Google Drive folder: log in to Google through webview and join the site's Google Group"
+        private const val DELETED_FOLDER = "The Google Drive folder of this entry was deleted"
 
         private const val TRIM_EPISODE_NAME_KEY = "trim_episode"
         private const val TRIM_EPISODE_NAME_DEFAULT = true

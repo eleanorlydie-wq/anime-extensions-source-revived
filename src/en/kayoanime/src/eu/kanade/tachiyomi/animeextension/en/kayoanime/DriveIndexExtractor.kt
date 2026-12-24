@@ -44,9 +44,14 @@ class DriveIndexExtractor(private val client: OkHttpClient, private val headers:
 
                 val popBody = "password=&page_token=$newToken&page_index=$newPageIndex".toRequestBody("application/x-www-form-urlencoded".toMediaType())
 
-                val parsedBody = client.newCall(
+                val response = client.newCall(
                     POST(url, body = popBody, headers = popHeaders),
-                ).execute().body.string().decrypt()
+                ).execute()
+                if (!response.isSuccessful) {
+                    response.close()
+                    throw Exception("HTTP error ${response.code}")
+                }
+                val parsedBody = response.body.string().decrypt()
                 val parsed = json.decodeFromString<ResponseData>(parsedBody)
 
                 parsed.data.files.forEach { item ->
