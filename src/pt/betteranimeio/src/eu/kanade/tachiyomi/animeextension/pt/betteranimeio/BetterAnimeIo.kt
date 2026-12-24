@@ -1,5 +1,8 @@
 package eu.kanade.tachiyomi.animeextension.pt.betteranimeio
 
+import android.util.Base64
+import aniyomi.lib.bloggerextractor.BloggerExtractor
+import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.multisrc.dooplay.DooPlay
@@ -23,7 +26,7 @@ class BetterAnimeIo :
     ) {
     private val contentUrl = "$baseUrl/animes"
 
-    private val extractor by lazy { BetterAnimeIoExtractor(client) }
+    private val bloggerExtractor by lazy { BloggerExtractor(client) }
 
     // ============================== Popular ===============================
     override fun popularAnimeSelector() = "div#featured-titles article.item div.poster"
@@ -31,9 +34,23 @@ class BetterAnimeIo :
     override fun popularAnimeRequest(page: Int): Request = GET(contentUrl, headers)
 
     // =============================== Latest ===============================
-    override fun latestUpdatesSelector() = "div#archive-content article.item div.poster"
+    override fun latestUpdatesSelector() = "div.items.full article.item div.poster"
 
     override fun latestUpdatesRequest(page: Int): Request = GET("$contentUrl/page/$page", headers)
+
+    // =============================== Search ===============================
+    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+        if (query.isBlank()) {
+            // The popular page has no second page.
+            if (filters.none { it is UriPartFilter && it.state != 0 }) return latestUpdatesRequest(page)
+            return super.searchAnimeRequest(page, query, filters)
+        }
+
+        val url = "$baseUrl/page/$page/".toHttpUrl().newBuilder()
+            .addQueryParameter("s", query)
+            .build()
+        return GET(url, headers)
+    }
 
     // ============================== Episodes ==============================
     override fun getSeasonEpisodes(season: Element): List<SEpisode> {
@@ -76,38 +93,53 @@ class BetterAnimeIo :
         val document = response.useAsJsoup()
         val players = document.select("ul#playeroptionsul li")
         return players.parallelCatchingFlatMapBlocking(::getPlayerVideos)
+            .ifEmpty { throw Exception("Nenhum vídeo disponível neste episódio") }
     }
 
     private suspend fun getPlayerVideos(player: Element): List<Video> {
         val url = getPlayerUrl(player)
-        if (url.isEmpty()) return emptyList()
-
         return when {
             "jwplayer?source=" in url || "jwplayer/?source=" in url -> {
-                val encodedSource = url.toHttpUrl().queryParameter("source") ?: return emptyList()
-                extractor.extractVideosFromApi(encodedSource)
+                val source = url.toHttpUrl().queryParameter("source") ?: return emptyList()
+                bloggerExtractor.videosFromUrl(getBloggerUrl(source), headers)
             }
             else -> emptyList()
         }
+    }
+
+    // The source is the reversed token of a Blogger video in base64.
+    private fun getBloggerUrl(source: String): String {
+        if ("blogger.com" in source) return source
+        val token = String(Base64.decode(source.replace(' ', '+'), Base64.DEFAULT)).reversed()
+        return "https://www.blogger.com/video.g?token=$token"
     }
 
     private suspend fun getPlayerUrl(player: Element): String {
         val type = player.attr("data-type")
         val id = player.attr("data-post")
         val num = player.attr("data-nume")
-        return try {
-            client.newCall(GET("$baseUrl/wp-json/dooplayer/v2/$id/$type/$num", headers))
-                .awaitSuccess()
-                .bodyString()
-                .substringAfter("\"embed_url\":\"")
-                .substringBefore("\",")
-                .replace("\\", "")
-        } catch (_: Exception) {
-            ""
-        }
+        return client.newCall(GET("$baseUrl/wp-json/dooplayer/v2/$id/$type/$num", headers))
+            .awaitSuccess()
+            .bodyString()
+            .substringAfter("\"embed_url\":\"")
+            .substringBefore("\",")
+            .replace("\\", "")
     }
 
     // ============================= Utilities ==============================
     override val prefQualityValues = arrayOf("360p", "720p", "1080p")
     override val prefQualityEntries = prefQualityValues
+
+    // Best quality first when the preferred one is missing.
+    override fun List<Video>.sort(): List<Video> {
+        val quality = preferences.getString(videoSortPrefKey, videoSortPrefDefault)!!
+        return sortedWith(
+            compareByDescending<Video> { it.quality.contains(quality) }
+                .thenByDescending { REGEX_QUALITY.find(it.quality)?.groupValues?.get(1)?.toIntOrNull() ?: 0 },
+        )
+    }
+
+    companion object {
+        private val REGEX_QUALITY = Regex("""(\d+)p""")
+    }
 }
