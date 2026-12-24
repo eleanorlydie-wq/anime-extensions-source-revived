@@ -14,7 +14,15 @@
                 <category android:name="android.intent.category.BROWSABLE" />
 
                 <data
+                    android:host="kaa.al"
+                    android:pathPattern="/..*"
+                    android:scheme="https" />
+                <data
                     android:host="kaa.lt"
+                    android:pathPattern="/..*"
+                    android:scheme="https" />
+                <data
+                    android:host="kaa.to"
                     android:pathPattern="/..*"
                     android:scheme="https" />
             </intent-filter>

@@ -274,7 +274,7 @@ class KickAssAnime :
     override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
         if (query.startsWith("https://")) {
             val url = query.toHttpUrl()
-            if (url.host != PREF_DOMAIN_DEFAULT.toHttpUrl().host) {
+            if (url.host !in SUPPORTED_HOSTS) {
                 throw Exception("Unsupported url")
             }
             val slug = url.pathSegments.getOrNull(0)?.takeIf(String::isNotBlank)
@@ -297,7 +297,6 @@ class KickAssAnime :
 
     private fun searchAnimeBySlugParse(response: Response): AnimesPage {
         val details = animeDetailsParse(response).apply {
-            setUrlWithoutDomain(response.request.url.toString())
             initialized = true
         }
 
@@ -350,19 +349,16 @@ class KickAssAnime :
     }
 
     companion object {
-        // KAA has .lt domain as primary, and others are redirects.
-        // This change is necessary as it forces all search traffic to go through primary domain to ensure all domains have searching abilities.
-
-        /**
-         * Only the primary URL does the search, other domains are redirects to it.
-         */
-        private const val SEARCH_BASE_URL = "https://kaa.lt"
+        // KAA has .al domain as primary, and others are redirects.
+        // The redirects drop the query string and turn POST into GET, so the API only works on the primary domain.
+        private const val SEARCH_BASE_URL = "https://kaa.al"
 
         private val SERVERS = arrayOf("VidStreaming", "CatStream", "BirdStream", "DuckStream")
         private val LOCALE = listOf(
             Pair("ja-JP", "Japanese"),
             Pair("en-US", "English"),
             Pair("es-ES", "Spanish (España)"),
+            Pair("es-419", "Spanish (Latin America)"),
             Pair("ko-KR", "Korean"),
             Pair("zh-CN", "Chinese (Simplified)"),
         )
@@ -395,20 +391,16 @@ class KickAssAnime :
         private const val PREF_DOMAIN_KEY = "preferred_domain"
         private const val PREF_DOMAIN_TITLE = "Preferred domain (requires app restart)"
 
-        // Check domains here: https://kickassanime.cx/
-        private val DOMAINS = listOf(
-            "kaa.lt", // Main site. Other domains are redirects to this site, meaning that any search with these domains fail because of non-existant addresses.
-            "kickass-anime.ru",
-            "kickass-anime.ro",
-            "kaa.to",
-            "kaa.rs",
-            // Removed https://kaa.si as its certificate expired, leading to SSL errors
-        )
+        // Only list domains that serve the API themselves. A saved domain that is not listed is reset to the first one.
+        private val DOMAINS = listOf("kaa.al")
+
+        // Links of the former domains are still accepted, the site uses the same slugs on all of them.
+        private val SUPPORTED_HOSTS = DOMAINS + listOf("kaa.lt", "kaa.to")
 
         private val PREF_DOMAIN_ENTRIES = DOMAINS.toTypedArray()
         private val PREF_DOMAIN_ENTRY_VALUES = DOMAINS.map { "https://$it" }.toTypedArray()
 
-        // Default is automatically https://kaa.lt since it's the first in the DOMAINS list above.
+        // Default is automatically https://kaa.al since it's the first in the DOMAINS list above.
         private val PREF_DOMAIN_DEFAULT = PREF_DOMAIN_ENTRY_VALUES[0]
 
         private const val PREF_HOSTER_EXCLUDE_KEY = "hoster_exclusion"
