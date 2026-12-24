@@ -1,6 +1,5 @@
 package eu.kanade.tachiyomi.animeextension.it.animeunity
 
-import android.annotation.SuppressLint
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
@@ -11,20 +10,17 @@ import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.network.awaitSuccess
-import eu.kanade.tachiyomi.util.asJsoup
+import keiyoushi.utils.bodyString
 import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.parallelCatchingFlatMap
+import keiyoushi.utils.parallelMap
 import keiyoushi.utils.parseAs
-import keiyoushi.utils.toJsonBody
-import kotlinx.serialization.json.Json
+import keiyoushi.utils.useAsJsoup
 import okhttp3.Headers
-import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.Response
-import uy.kohesive.injekt.injectLazy
-import java.text.SimpleDateFormat
 
 class AnimeUnity :
     AnimeHttpSource(),
@@ -33,335 +29,124 @@ class AnimeUnity :
 
     // TODO: Check frequency of url changes to potentially
     // add back overridable baseurl preference
-    override val baseUrl = "https://www.animeunity.co"
+    override val baseUrl = "https://animeunity.cv"
 
     override val lang = "it"
 
     override val supportsLatest = true
 
-    private val json: Json by injectLazy()
-
     private val preferences by getPreferencesLazy()
+
+    private val apiHeaders: Headers by lazy {
+        headersBuilder()
+            .add("Accept", "application/json, text/plain, */*")
+            .add("X-Requested-With", "XMLHttpRequest")
+            .build()
+    }
 
     // ============================== Popular ===============================
 
-    override fun popularAnimeRequest(page: Int): Request = GET("$baseUrl/top-anime?popular=true&page=$page", headers = headers)
+    override fun popularAnimeRequest(page: Int): Request = GET("$baseUrl/api/top-anime?popular=true&page=$page", apiHeaders)
 
-    override fun popularAnimeParse(response: Response): AnimesPage {
-        val parsed =
-            response.parseAs<AnimeResponse> {
-                it
-                    .substringAfter("top-anime animes=\"")
-                    .substringBefore("\"></top-anime>")
-                    .replace("&quot;", "\"")
-            }
-
-        val animeList =
-            parsed.data.map { ani ->
-                SAnime.create().apply {
-                    title = ani.title_eng
-                    url = "${ani.id}-${ani.slug}"
-                    thumbnail_url = ani.imageurl ?: ""
-                }
-            }
-
-        return AnimesPage(animeList, parsed.current_page < parsed.last_page)
-    }
+    override fun popularAnimeParse(response: Response): AnimesPage = response.parseAs<AnimePageDto>().toAnimesPage()
 
     // =============================== Latest ===============================
 
-    override fun latestUpdatesRequest(page: Int): Request = GET("$baseUrl/?anime=$page", headers = headers)
+    override fun latestUpdatesRequest(page: Int): Request = GET("$baseUrl/api/home/latest-episodes?page=$page", apiHeaders)
 
-    override fun latestUpdatesParse(response: Response): AnimesPage {
-        val document = response.asJsoup()
-
-        val animeList =
-            document.select("div.home-wrapper-body > div.row > div.latest-anime-container").map {
-                SAnime.create().apply {
-                    title = it.select("a > strong").text()
-                    url = it.selectFirst("a")!!.attr("href").substringAfter("/anime/")
-                    thumbnail_url = it.select("img").attr("src")
-                }
-            }
-
-        val hasNextPage = document.select("ul.pagination > li.active ~ li").first() != null
-
-        return AnimesPage(animeList, hasNextPage)
-    }
+    override fun latestUpdatesParse(response: Response): AnimesPage = response.parseAs<LatestPageDto>().toAnimesPage()
 
     // =============================== Search ===============================
 
-    override fun searchAnimeRequest(
-        page: Int,
-        query: String,
-        filters: AnimeFilterList,
-    ): Request = throw UnsupportedOperationException()
+    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+        val url = "$baseUrl/api/archive".toHttpUrl().newBuilder().apply {
+            addQueryParameter("page", page.toString())
+            if (query.isNotBlank()) addQueryParameter("query", query.trim())
+            AnimeUnityFilters.applyTo(this, filters)
+        }.build()
 
-    override suspend fun getSearchAnime(
-        page: Int,
-        query: String,
-        filters: AnimeFilterList,
-    ): AnimesPage {
-        val params = AnimeUnityFilters.getSearchParameters(filters)
-        return client
-            .newCall(searchAnimeRequest(page, query, params))
-            .awaitSuccess()
-            .use { response ->
-                searchAnimeParse(response, page)
-            }
+        return GET(url, apiHeaders)
     }
 
-    private fun searchAnimeRequest(
-        page: Int,
-        query: String,
-        filters: AnimeUnityFilters.FilterSearchParams,
-    ): Request {
-        val archivioResponse =
-            client
-                .newCall(
-                    GET("$baseUrl/archivio", headers = headers),
-                ).execute()
-
-        val document = archivioResponse.asJsoup()
-
-        val crsfToken = document.select("meta[name=csrf-token]").attr("content")
-        var newHeadersBuilder = headers.newBuilder()
-        for (cookie in archivioResponse.headers) {
-            if (cookie.first == "set-cookie" && cookie.second.startsWith("XSRF-TOKEN")) {
-                newHeadersBuilder.add(
-                    "X-XSRF-TOKEN",
-                    cookie
-                        .second
-                        .substringAfter("=")
-                        .substringBefore(";")
-                        .replace("%3D", "="),
-                )
-            }
-
-            if (cookie.first == "set-cookie" && cookie.second.startsWith("animeunity_session")) {
-                newHeadersBuilder.add("Cookie", cookie.second.substringBefore(";").replace("%3D", "="))
-            }
-        }
-        newHeadersBuilder
-            .add("X-CSRF-TOKEN", crsfToken)
-            .add("Accept-Language", "en-US,en;q=0.5")
-            .add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:101.0) Gecko/20100101 Firefox/101.0")
-
-        if (filters.top.isNotEmpty()) {
-            val topHeaders =
-                newHeadersBuilder
-                    .add("X-CSRF-TOKEN", crsfToken)
-                    .add("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
-                    .add("Referer", "$baseUrl/${filters.top}")
-            return GET("$baseUrl/${filters.top}", headers = topHeaders.build())
-        }
-
-        val searchHeaders =
-            newHeadersBuilder
-                .add("Accept", "application/json, text/plain, */*")
-                .add("Content-Type", "application/json;charset=utf-8")
-                .add("Origin", baseUrl)
-                .add("Referer", archivioResponse.request.url.toString())
-                .add("X-Requested-With", "XMLHttpRequest")
-                .build()
-
-        val body =
-            """
-            {
-                "title": ${query.falseIfEmpty()},
-                "type": ${filters.type.falseIfEmpty()},
-                "year": ${filters.year.falseIfEmpty()},
-                "order": ${filters.order.falseIfEmpty()},
-                "status": ${filters.state.falseIfEmpty()},
-                "genres": ${filters.genre.ifEmpty { "false" }},
-                "offset": ${(page - 1) * 30},
-                "dubbed": ${if (filters.dub.isEmpty()) "false" else "true"},
-                "season": ${filters.season.falseIfEmpty()}
-            }
-            """.trimIndent().toJsonBody()
-
-        return POST("$baseUrl/archivio/get-animes", body = body, headers = searchHeaders)
-    }
-
-    override fun searchAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException()
-
-    private fun searchAnimeParse(
-        response: Response,
-        page: Int,
-    ): AnimesPage = if (response.request.method == "POST") {
-        val data = response.parseAs<SearchResponse>()
-
-        val animeList =
-            data.records.map {
-                SAnime.create().apply {
-                    title = it.title_eng
-                    thumbnail_url = it.imageurl
-                    url = "${it.id}-${it.slug}"
-                }
-            }
-
-        AnimesPage(animeList, data.tot - page * 30 >= 30 && data.tot > 30)
-    } else {
-        popularAnimeParse(response)
-    }
+    override fun searchAnimeParse(response: Response): AnimesPage = popularAnimeParse(response)
 
     override fun getFilterList(): AnimeFilterList = AnimeUnityFilters.FILTER_LIST
 
     // =========================== Anime Details ============================
 
-    override fun animeDetailsRequest(anime: SAnime): Request = GET("$baseUrl/anime/${anime.url}")
+    override fun animeDetailsRequest(anime: SAnime): Request = GET("$baseUrl/anime/${anime.url}", headers)
 
-    override fun animeDetailsParse(response: Response): SAnime {
-        val document = response.asJsoup()
-
-        val videoPlayer = document.selectFirst("video-player[episodes_count]")!!
-
-        val animeDetails =
-            json.decodeFromString<AnimeInfo>(
-                videoPlayer.attr("anime").replace("&quot;", "\""),
-            )
-
-        return SAnime.create().apply {
-            title = animeDetails.title_eng
-            status = parseStatus(animeDetails.status)
-            artist = animeDetails.studio ?: ""
-            genre = animeDetails.genres.joinToString(", ") { it.name }
-            description =
-                buildString {
-                    append(animeDetails.plot)
-                    append("\n\nTipo: ${animeDetails.type}")
-                    append("\nStagione: ${animeDetails.season} ${animeDetails.date}")
-                    append("\nValutazione: ★${animeDetails.score ?: "-"}")
-                }
-        }
-    }
+    override fun animeDetailsParse(response: Response): SAnime = response.inertiaProps<AnimeProps>().anime.toSAnimeDetails()
 
     // ============================== Episodes ==============================
 
-    override fun episodeListRequest(anime: SAnime): Request = GET("$baseUrl/anime/${anime.url}", headers = headers)
+    override fun episodeListRequest(anime: SAnime): Request = animeDetailsRequest(anime)
 
-    override fun episodeListParse(response: Response): List<SEpisode> {
-        val episodeList = mutableListOf<SEpisode>()
-        val document = response.asJsoup()
+    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
+        val props = client.newCall(episodeListRequest(anime)).awaitSuccess().inertiaProps<AnimeProps>()
+        val loaded = props.loadedEpisodes
 
-        val crsfToken = document.select("meta[name=csrf-token]").attr("content")
-        var newHeadersBuilder = headers.newBuilder()
-        for (cookie in response.headers) {
-            if (cookie.first == "set-cookie" && cookie.second.startsWith("XSRF-TOKEN")) {
-                newHeadersBuilder.add(
-                    "X-XSRF-TOKEN",
-                    cookie
-                        .second
-                        .substringAfter("=")
-                        .substringBefore(";")
-                        .replace("%3D", "="),
-                )
-            }
-
-            if (cookie.first == "set-cookie" && cookie.second.startsWith("animeunity_session")) {
-                newHeadersBuilder.add("Cookie", cookie.second.substringBefore(";").replace("%3D", "="))
-            }
-        }
-        newHeadersBuilder
-            .add("X-CSRF-TOKEN", crsfToken)
-            .add("Content-Type", "application/json")
-            .add("Referer", response.request.url.toString())
-            .add("Accept", "application/json, text/plain, */*")
-            .add("Accept-Language", "en-US,en;q=0.5")
-            .add("X-Requested-With", "XMLHttpRequest")
-        val newHeaders = newHeadersBuilder.build()
-
-        val videoPlayer = document.selectFirst("video-player[episodes_count]")!!
-        val episodeCount = videoPlayer.attr("episodes_count").toInt()
-        val animeId =
-            response
-                .request
-                .url
-                .toString()
-                .substringAfter("/anime/")
-                .substringBefore("-")
-
-        val episodes =
-            json.decodeFromString<List<Episode>>(
-                videoPlayer.attr("episodes").replace("&quot;", "\""),
-            )
-
-        episodeList.addAll(
-            episodes
-                .filter {
-                    it.id != null
-                }.map {
-                    SEpisode.create().apply {
-                        name = "Episode ${it.number}"
-                        date_upload = parseDate(it.created_at)
-                        episode_number = it.number.split("-")[0].toFloatOrNull() ?: 0F
-                        setUrlWithoutDomain(
-                            response
-                                .request
-                                .url
-                                .newBuilder()
-                                .addPathSegment(it.id.toString())
-                                .toString(),
-                        )
-                    }
-                },
-        )
-
-        if (episodeCount > 120) {
-            var start = 121
-            var end = 240
-
-            while (end < episodeCount) {
-                episodeList.addAll(
-                    addFromApi(start, end, animeId, newHeaders, response.request.url),
-                )
-                start += 120
-                end += 120
-            }
-
-            if (episodeCount >= start) {
-                episodeList.addAll(
-                    addFromApi(start, episodeCount, animeId, newHeaders, response.request.url),
-                )
-            }
+        // Entries of the old site can have been merged into another one, so the saved id is not used here
+        val otherEpisodes = loaded.pageStarts.filter { it != loaded.start }.parallelMap { start ->
+            client.newCall(GET("$baseUrl/api/anime/${props.anime.id}/episodes?start=$start", apiHeaders))
+                .awaitSuccess()
+                .parseAs<EpisodesDto>()
+                .episodes
         }
 
-        return episodeList.sortedBy { it.episode_number }.reversed()
+        // The old site had a separate entry for the dub, keep the episode urls of both kinds
+        val urlLanguage = if (anime.url.endsWith("-ita")) "ita" else "jpn"
+
+        return (loaded.episodes + otherEpisodes.flatten()).mapNotNull { episode ->
+            val videos = episode.videos
+            val video = videos.firstOrNull { it.language == urlLanguage } ?: videos.firstOrNull() ?: return@mapNotNull null
+
+            SEpisode.create().apply {
+                name = "Episode ${episode.number}"
+                episode_number = episode.number.substringBefore("-").toFloatOrNull() ?: 0F
+                scanlator = videos.joinToString { it.language.uppercase() }
+                url = "/anime/${anime.url}/${video.id}"
+            }
+        }.sortedByDescending { it.episode_number }
     }
+
+    override fun episodeListParse(response: Response): List<SEpisode> = throw UnsupportedOperationException()
 
     // ============================ Video Links =============================
 
+    override fun videoListRequest(episode: SEpisode): Request = GET(baseUrl + episode.url, headers)
+
     override suspend fun getVideoList(episode: SEpisode): List<Video> {
-        val videoList = mutableListOf<Video>()
-        val doc =
-            client
-                .newCall(
-                    GET(baseUrl + episode.url, headers),
-                ).execute()
-                .asJsoup()
-        val iframeUrl =
-            doc.selectFirst("video-player[embed_url]")?.attr("abs:embed_url")
-                ?: error("Failed to extract iframe")
+        val props = client.newCall(videoListRequest(episode)).awaitSuccess().inertiaProps<VideoProps>()
+
+        val videoList = props.episode.videos.ifEmpty { listOf(props.video) }.parallelCatchingFlatMap { video ->
+            val embedUrl = if (video.id == props.video.id) {
+                props.embedUrl
+            } else {
+                val url = "$baseUrl${episode.url.substringBeforeLast("/")}/${video.id}"
+                client.newCall(GET(url, headers)).awaitSuccess().inertiaProps<VideoProps>().embedUrl
+            }
+            videosFromEmbed(embedUrl, video.language.uppercase())
+        }
+
+        require(videoList.isNotEmpty()) { "Failed to fetch videos" }
+
+        return videoList.sort()
+    }
+
+    private suspend fun videosFromEmbed(embedUrl: String, language: String): List<Video> {
         val iframeHeaders =
             headers
                 .newBuilder()
                 .add("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
-                .add("Host", iframeUrl.toHttpUrl().host)
                 .add("Referer", "$baseUrl/")
                 .build()
 
-        val iframe =
-            client
-                .newCall(
-                    GET(iframeUrl, headers = iframeHeaders),
-                ).execute()
-                .asJsoup()
-        val scripts = iframe.select("script")
-        val script = scripts.find { it.data().contains("masterPlaylist") }!!.data().replace("\n", "\t")
-        val playlistUrl = Regex("""url: ?'(.*?)'""").find(script)!!.groupValues[1]
-
-        val expires = Regex("""'expires': ?'(\d+)'""").find(script)!!.groupValues[1]
-        val token = Regex("""'token': ?'([\w-]+)'""").find(script)!!.groupValues[1]
+        val iframe = client.newCall(GET(embedUrl, iframeHeaders)).awaitSuccess().useAsJsoup()
+        val script = iframe.selectFirst("script:containsData(masterPlaylist)")!!.data().replace("\n", "\t")
+        val playlistUrl = PLAYLIST_REGEX.find(script)!!.groupValues[1]
+        val expires = EXPIRES_REGEX.find(script)!!.groupValues[1]
+        val token = TOKEN_REGEX.find(script)!!.groupValues[1]
 
         val masterPlUrl = buildString {
             append(playlistUrl)
@@ -371,117 +156,50 @@ class AnimeUnity :
             append("&expires=")
             append(expires)
         }
-        val masterPl =
-            client
-                .newCall(GET(masterPlUrl))
-                .execute()
-                .body
-                .string()
+        val masterPl = client.newCall(GET(masterPlUrl, headers)).awaitSuccess().bodyString()
 
-        // Subtitles are nowhere to be seen... I'm leaving this regex for future reference
-        /*val subList =
-            Regex("""#EXT-X-MEDIA:TYPE=SUBTITLES.*?NAME="(.*?)".*?URI="(.*?)"""")
-                .findAll(masterPl)
-                .map {
-                    Track(it.groupValues[2], it.groupValues[1])
-                }.toList()*/
-
-        Regex("""https?://[^/]+/playlist/(.+)\?.*type=video&.*rendition=(\d+p?).*""").findAll(masterPl).forEach { match ->
+        return RENDITION_REGEX.findAll(masterPl).map { match ->
             var videoUrl = match.groupValues[0]
             val filename = match.groupValues[1]
             if (!filename.endsWith(".m3u8")) {
-                videoUrl = videoUrl.replace(filename, "$filename.m3u8")
+                videoUrl = videoUrl.replace("/playlist/$filename?", "/playlist/$filename.m3u8?")
             }
-            val quality = match.groupValues[2]
-            videoList.add(Video(videoUrl, quality, videoUrl))
-        }
-
-        require(videoList.isNotEmpty()) { "Failed to fetch videos" }
-
-        return videoList
+            Video(videoUrl, "${match.groupValues[2]} - $language", videoUrl)
+        }.toList()
     }
-
-    override fun videoListRequest(episode: SEpisode): Request = throw UnsupportedOperationException()
 
     override fun videoListParse(response: Response): List<Video> = throw UnsupportedOperationException()
 
     // ============================= Utilities ==============================
 
-    private fun parseStatus(statusString: String): Int = when (statusString) {
-        "In Corso" -> SAnime.ONGOING
-        "Terminato" -> SAnime.COMPLETED
-        else -> SAnime.UNKNOWN
-    }
-
-    private fun addFromApi(
-        start: Int,
-        end: Int,
-        animeId: String,
-        headers: Headers,
-        url: HttpUrl,
-    ): List<SEpisode> {
-        val response =
-            client
-                .newCall(
-                    GET("$baseUrl/info_api/$animeId/1?start_range=$start&end_range=$end", headers = headers),
-                ).execute()
-        val json = response.parseAs<ApiResponse>()
-        return json
-            .episodes
-            .filter {
-                it.id != null
-            }.map {
-                SEpisode.create().apply {
-                    name = "Episode ${it.number}"
-                    date_upload = parseDate(it.created_at)
-                    episode_number = it.number.split("-")[0].toFloatOrNull() ?: 0F
-                    setUrlWithoutDomain(
-                        url
-                            .newBuilder()
-                            .addPathSegment(it.id.toString())
-                            .toString(),
-                    )
-                }
-            }
-    }
-
-    private fun String.falseIfEmpty(): String = if (this.isEmpty()) {
-        "false"
-    } else {
-        "\"${this}\""
-    }
-
-    @SuppressLint("SimpleDateFormat")
-    private fun parseDate(date: String): Long {
-        val knownPatterns: MutableList<SimpleDateFormat> = ArrayList()
-        knownPatterns.add(SimpleDateFormat("yyyy-MM-dd hh:mm:ss"))
-
-        for (pattern in knownPatterns) {
-            try {
-                // Take a try
-                return pattern.parse(date)!!.time
-            } catch (e: Throwable) {
-                // Loop on
-            }
-        }
-        return System.currentTimeMillis()
-    }
+    private inline fun <reified T> Response.inertiaProps(): T = useAsJsoup()
+        .selectFirst("#app[data-page]")!!
+        .attr("data-page")
+        .parseAs<InertiaDto<T>>()
+        .props
 
     override fun List<Video>.sort(): List<Video> {
         val quality = preferences.getString(PREF_QUALITY_KEY, PREF_QUALITY_DEFAULT)!!
+        val language = preferences.getString(PREF_LANGUAGE_KEY, PREF_LANGUAGE_DEFAULT)!!
 
-        return this
-            .sortedWith(
-                compareBy(
-                    { it.quality.contains(quality) },
-                    { it.quality.substringBefore("p").toIntOrNull() ?: 0 },
-                ),
-            ).reversed()
+        return sortedWith(
+            compareByDescending<Video> { it.quality.endsWith(language) }
+                .thenByDescending { it.quality.contains(quality) }
+                .thenByDescending { it.quality.substringBefore("p").toIntOrNull() ?: 0 },
+        )
     }
 
     companion object {
         private const val PREF_QUALITY_KEY = "preferred_quality"
         private const val PREF_QUALITY_DEFAULT = "1080"
+
+        private const val PREF_LANGUAGE_KEY = "preferred_language"
+        private const val PREF_LANGUAGE_DEFAULT = "ITA"
+
+        private val PLAYLIST_REGEX = Regex("""url: ?'(.*?)'""")
+        private val EXPIRES_REGEX = Regex("""'expires': ?'(\d+)'""")
+        private val TOKEN_REGEX = Regex("""'token': ?'([\w-]+)'""")
+        private val RENDITION_REGEX = Regex("""https?://[^/]+/playlist/(.+)\?.*type=video&.*rendition=(\d+p?).*""")
     }
 
     // ============================== Settings ==============================
@@ -502,6 +220,16 @@ class AnimeUnity :
                     val entry = entryValues[index] as String
                     preferences.edit().putString(key, entry).commit()
                 }
+            }.also(screen::addPreference)
+
+        ListPreference(screen.context)
+            .apply {
+                key = PREF_LANGUAGE_KEY
+                title = "Preferred language"
+                entries = arrayOf("Italiano", "Giapponese", "Inglese", "Cinese", "Coreano")
+                entryValues = arrayOf("ITA", "JPN", "ENG", "CHN", "KOR")
+                setDefaultValue(PREF_LANGUAGE_DEFAULT)
+                summary = "%s"
             }.also(screen::addPreference)
     }
 }
