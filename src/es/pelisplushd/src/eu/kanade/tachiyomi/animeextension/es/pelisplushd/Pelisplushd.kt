@@ -16,6 +16,7 @@ import keiyoushi.utils.flatMapCatching
 import keiyoushi.utils.parseAs
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.Response
 import org.jsoup.Jsoup
@@ -40,6 +41,12 @@ class Pelisplushd : PelisPlus() {
         private val POW_DIFFICULTY_REGEX = """POW_DIFFICULTY\s*=\s*(\d+)""".toRegex()
         private val POW_SALT_REGEX = """POW_SALT\s*=\s*['"]([^'"]+)['"]""".toRegex()
         private const val POW_MAX_NONCE = 5_000_000
+
+        // Many covers are linked in their original size of about 1 MB
+        private val POSTER_SIZE_REGEX = "/t/p/(?:w154|original)/".toRegex()
+
+        // "/serie/<slug>#s1-e2" or "/anime/<slug>#s1-e2", for episodes stored earlier "/serie/<slug>/temporada/1/capitulo/2"
+        private val EPISODE_URL_REGEX = """(/(?:serie|anime)/[^/#?]+)(?:#s|/temporada/)(\d+)(?:-e|/capitulo/)(\d+)""".toRegex()
     }
 
     override fun popularAnimeSelector(): String = "div.Posters a.Posters-link"
@@ -49,10 +56,10 @@ class Pelisplushd : PelisPlus() {
     override fun popularAnimeFromElement(element: Element): SAnime = SAnime.create().apply {
         setUrlWithoutDomain(element.select("a").attr("abs:href"))
         title = element.select("a div.listing-content p").text()
-        thumbnail_url = element.select("a img").attr("src").replace("/w154/", "/w200/")
+        thumbnail_url = element.select("a img").attr("src").replace(POSTER_SIZE_REGEX, "/t/p/w200/")
     }
 
-    override fun popularAnimeNextPageSelector(): String = "a.page-link"
+    override fun popularAnimeNextPageSelector(): String = "a.page-link[rel=next]"
 
     override fun episodeListParse(response: Response): List<SEpisode> {
         val episodes = mutableListOf<SEpisode>()
@@ -77,12 +84,23 @@ class Pelisplushd : PelisPlus() {
         return episodes.reversed()
     }
 
-    override fun videoListParse(response: Response): List<Video> {
-        val document = response.asJsoup()
-        val data = document.selectFirst("script:containsData(video[1] = )")?.data() ?: return emptyList()
+    // Episodes are anchors on the series page, which loads their servers from this endpoint
+    override fun videoListRequest(episode: SEpisode): Request {
+        val match = EPISODE_URL_REGEX.find(episode.url) ?: return super.videoListRequest(episode)
+        val (path, season, number) = match.destructured
+        return GET("$baseUrl$path/episodio/$season/$number", headers)
+    }
 
-        return REGEX_VIDEO_OPTS.findAll(data).map { it.groupValues[1] }
-            .filter { it.contains("embed69.org") }.toList()
+    override fun videoListParse(response: Response): List<Video> {
+        val servers = if ("episodio" in response.request.url.pathSegments) {
+            response.parseAs<EpisodeResponseDto>().data.servers.mapNotNull { it.url }
+        } else {
+            val data = response.asJsoup().selectFirst("script:containsData(video[1] = )")?.data().orEmpty()
+            REGEX_VIDEO_OPTS.findAll(data).map { it.groupValues[1] }.toList()
+        }
+        if (servers.isEmpty()) throw Exception("No se encontraron servidores para este título")
+
+        val videos = servers.filter { it.contains("embed69.org") }
             .flatMapCatching { opt ->
                 val html = client.newCall(GET(opt, headers)).execute().bodyString()
                 val docResponse = Jsoup.parse(html)
@@ -108,6 +126,10 @@ class Pelisplushd : PelisPlus() {
                         }
                 }
             }
+
+        return videos.ifEmpty {
+            throw Exception("El reproductor de este título solo funciona en la web. Ábrelo en WebView")
+        }
     }
 
     // embed69 derives the AES key from a small proof-of-work:
@@ -144,10 +166,16 @@ class Pelisplushd : PelisPlus() {
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val filterList = if (filters.isEmpty()) getFilterList() else filters
         val genreFilter = filterList.find { it is GenreFilter } as GenreFilter
-        val tagFilter = filters.find { it is Tags } as Tags
+        val tagFilter = filterList.find { it is Tags } as Tags
 
         return when {
-            query.isNotBlank() -> GET("$baseUrl/search?s=$query&page=$page", headers)
+            query.isNotBlank() -> {
+                val url = "$baseUrl/search".toHttpUrl().newBuilder()
+                    .addQueryParameter("s", query)
+                    .addQueryParameter("page", page.toString())
+                    .build()
+                GET(url, headers)
+            }
             genreFilter.state != 0 -> GET("$baseUrl/${genreFilter.toUriPart()}?page=$page")
             tagFilter.state.isNotBlank() -> GET("$baseUrl/year/${tagFilter.state}?page=$page")
             else -> GET("$baseUrl/peliculas?page=$page")
@@ -155,12 +183,11 @@ class Pelisplushd : PelisPlus() {
     }
 
     override fun animeDetailsParse(document: Document): SAnime = SAnime.create().apply {
-        title = document.selectFirst("h1.m-b-5")!!.text()
-        thumbnail_url = document.selectFirst("div.card-body div.row div.col-sm-3 img.img-fluid")!!
-            .attr("src").replace("/w154/", "/w500/")
-        description = document.selectFirst("div.col-sm-4 div.text-large")!!.ownText()
-        genre = document.select("div.p-v-20.p-h-15.text-center a span").joinToString { it.text() }
-        status = SAnime.COMPLETED
+        title = document.selectFirst("h1.fiche-title")!!.ownText()
+        thumbnail_url = document.selectFirst(".fiche-poster img")?.absUrl("src")?.replace(POSTER_SIZE_REGEX, "/t/p/w500/")
+        description = document.selectFirst(".fiche-synopsis")?.text()
+        genre = document.select("a.item-meta-tag").joinToString { it.text() }
+        status = if (document.location().contains("/pelicula/")) SAnime.COMPLETED else SAnime.UNKNOWN
     }
 
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(
@@ -218,4 +245,13 @@ class Pelisplushd : PelisPlus() {
         val type: String? = null,
         val servername: String? = null,
     )
+
+    @Serializable
+    data class EpisodeResponseDto(val data: EpisodeDataDto)
+
+    @Serializable
+    data class EpisodeDataDto(val servers: List<EpisodeServerDto> = emptyList())
+
+    @Serializable
+    data class EpisodeServerDto(val url: String? = null)
 }
