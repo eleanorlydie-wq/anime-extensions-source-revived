@@ -12,7 +12,6 @@ import aniyomi.lib.vudeoextractor.VudeoExtractor
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
-import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
@@ -29,6 +28,7 @@ import okhttp3.Request
 import okhttp3.Response
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.util.concurrent.TimeUnit
 
 class Vostfree :
     ParsedAnimeHttpSource(),
@@ -36,7 +36,7 @@ class Vostfree :
 
     override val name = "Vostfree"
 
-    override val baseUrl = "https://vostfree.ws"
+    override val baseUrl = "https://ipv4.vostfree.ws"
 
     override val lang = "fr"
 
@@ -57,7 +57,8 @@ class Vostfree :
         thumbnail_url = element.selectFirst("span.image img")?.absUrl("src")
     }
 
-    override fun popularAnimeNextPageSelector() = "span.next-page"
+    // The last page has the text too, but not inside a link
+    override fun popularAnimeNextPageSelector() = "a > span.next-page"
 
     // =============================== Latest ===============================
     override fun latestUpdatesNextPageSelector() = throw UnsupportedOperationException()
@@ -74,12 +75,17 @@ class Vostfree :
         val genreFilter = filterList.find { it is GenreFilter } as GenreFilter
         val typeFilter = filterList.find { it is TypeFilter } as TypeFilter
 
+        // The site answers a shorter query with its empty search form
+        if (query.isNotBlank() && query.trim().length < 4) {
+            throw Exception("This site needs at least 4 letters to search")
+        }
+
         val formData = FormBody.Builder()
             .addEncoded("do", "search")
             .addEncoded("subaction", "search")
-            .addEncoded("search_start", "0")
+            .addEncoded("search_start", if (page == 1) "0" else "$page")
             .addEncoded("full_search", "0")
-            .addEncoded("result_from", "1")
+            .addEncoded("result_from", "${(page - 1) * 12 + 1}")
             .addEncoded("story", query)
             .build()
 
@@ -93,20 +99,13 @@ class Vostfree :
 
     override fun searchAnimeSelector() = "div#dle-content div.search-result, " + popularAnimeSelector()
 
-    override fun searchAnimeParse(response: Response): AnimesPage {
-        val document = response.asJsoup()
-        val animes = document.select(searchAnimeSelector()).map(::searchAnimeFromElement)
-
-        return AnimesPage(animes, false)
-    }
-
     override fun searchAnimeFromElement(element: Element) = popularAnimeFromElement(element)
     override fun searchAnimeNextPageSelector() = popularAnimeNextPageSelector()
 
     // =========================== Anime Details ============================
     override fun animeDetailsParse(document: Document) = SAnime.create().apply {
         title = document.select("div.slide-middle h1").text()
-        description = document.selectFirst("div.slide-desc")?.ownText()
+        description = document.selectFirst("div.slide-desc")?.apply { select("span.cast").remove() }?.text()
         thumbnail_url = document.selectFirst("div.slide-poster img")?.absUrl("src")
         genre = document.select("li.right b.fa-bookmark-o ~ a").joinToString { it.text() }
     }
@@ -138,13 +137,21 @@ class Vostfree :
     override fun episodeFromElement(element: Element) = throw UnsupportedOperationException()
 
     // ============================ Video Links =============================
-    private val doodExtractor by lazy { DoodExtractor(client) }
-    private val mixdropExtractor by lazy { MixDropExtractor(client) }
-    private val okruExtractor by lazy { OkruExtractor(client) }
-    private val sibnetExtractor by lazy { SibnetExtractor(client) }
-    private val uqloadExtractor by lazy { UqloadExtractor(client) }
-    private val voeExtractor by lazy { VoeExtractor(client, headers) }
-    private val vudeoExtractor by lazy { VudeoExtractor(client) }
+    // All players are shown together, one that doesn't answer must not hold up the others
+    private val playerClient by lazy {
+        client.newBuilder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val doodExtractor by lazy { DoodExtractor(playerClient) }
+    private val mixdropExtractor by lazy { MixDropExtractor(playerClient) }
+    private val okruExtractor by lazy { OkruExtractor(playerClient) }
+    private val sibnetExtractor by lazy { SibnetExtractor(playerClient) }
+    private val uqloadExtractor by lazy { UqloadExtractor(playerClient) }
+    private val voeExtractor by lazy { VoeExtractor(playerClient, headers) }
+    private val vudeoExtractor by lazy { VudeoExtractor(playerClient) }
 
     override fun videoListParse(response: Response) = throw UnsupportedOperationException()
 
@@ -174,6 +181,8 @@ class Vostfree :
                 "vudeo" -> vudeoExtractor.videosFromUrl(content)
                 else -> emptyList()
             }
+        }.ifEmpty {
+            throw Exception("No player of this episode works at the moment")
         }
     }
 
@@ -187,7 +196,7 @@ class Vostfree :
         val quality = preferences.getString(PREF_QUALITY_KEY, PREF_QUALITY_DEFAULT)!!
 
         return sortedWith(
-            compareBy { it.quality.contains(quality) },
+            compareBy { it.quality.contains(quality, true) },
         ).reversed()
     }
 
@@ -237,6 +246,7 @@ class Vostfree :
             key = PREF_QUALITY_KEY
             title = PREF_QUALITY_TITLE
             entries = PREF_QUALITY_ENTRIES
+            entryValues = PREF_QUALITY_ENTRIES
             setDefaultValue(PREF_QUALITY_DEFAULT)
             summary = "%s"
         }.also(screen::addPreference)
