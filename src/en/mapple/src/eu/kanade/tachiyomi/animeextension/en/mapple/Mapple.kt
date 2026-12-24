@@ -22,7 +22,7 @@ import keiyoushi.utils.addSetPreference
 import keiyoushi.utils.delegate
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parallelCatchingFlatMap
-import keiyoushi.utils.parallelMapNotNull
+import keiyoushi.utils.parallelMap
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonBody
 import kotlinx.serialization.Serializable
@@ -62,13 +62,18 @@ class Mapple :
 
     private val playlistUtils by lazy { PlaylistUtils(client, headers) }
 
+    private val apiKey: String
+        get() = preferences.tmdbKeyPref.trim()
+            .ifBlank { TMDB_API_KEY }
+            .ifBlank { throw Exception("TMDB API key missing. Add your own (free) key in the extension settings.") }
+
     // ============================== Popular ===============================
     override fun popularAnimeRequest(page: Int): Request {
         val url = apiUrl.toHttpUrl().newBuilder().apply {
             addPathSegment("trending")
             addPathSegment("all")
             addPathSegment("week")
-            addQueryParameter("api_key", TMDB_API_KEY)
+            addQueryParameter("api_key", apiKey)
             addQueryParameter("language", "en-US")
             addQueryParameter("page", page.toString())
         }.build()
@@ -81,12 +86,10 @@ class Mapple :
     override suspend fun getLatestUpdates(page: Int): AnimesPage {
         val types = if (preferences.latestPref == "movie") listOf("movie", "tv") else listOf("tv", "movie")
 
-        return types.parallelMapNotNull { mediaType ->
-            runCatching {
-                client.newCall(latestUpdatesRequest(page, mediaType))
-                    .awaitSuccess()
-                    .use { latestUpdatesParse(it) }
-            }.getOrNull()
+        return types.loadAny { mediaType ->
+            client.newCall(latestUpdatesRequest(page, mediaType))
+                .awaitSuccess()
+                .use { latestUpdatesParse(it) }
         }.let { animePages ->
             val animes = animePages.flatMap { it.animes }
             val hasNextPage = animePages.any { it.hasNextPage }
@@ -98,15 +101,16 @@ class Mapple :
 
     private fun latestUpdatesRequest(page: Int, mediaType: String): Request {
         val date = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val dateField = if (mediaType == "movie") "primary_release_date" else "first_air_date"
         val url = apiUrl.toHttpUrl().newBuilder().apply {
             addPathSegment("discover")
             addPathSegment(mediaType)
-            addQueryParameter("api_key", TMDB_API_KEY)
+            addQueryParameter("api_key", apiKey)
             addQueryParameter("language", "en-US")
-            addQueryParameter("sort_by", "primary_release_date.desc")
+            addQueryParameter("sort_by", "$dateField.desc")
             addQueryParameter("page", page.toString())
             addQueryParameter("vote_count.gte", "50")
-            addQueryParameter("primary_release_date.lte", date)
+            addQueryParameter("$dateField.lte", date)
         }.build()
         return GET(url)
     }
@@ -118,12 +122,10 @@ class Mapple :
         if (query.isNotBlank()) {
             val types = if (preferences.latestPref == "movie") listOf("movie", "tv") else listOf("tv", "movie")
 
-            val pageDtos = types.parallelMapNotNull { mediaType ->
-                runCatching {
-                    client.newCall(searchAnimeRequest(page, query, mediaType))
-                        .awaitSuccess()
-                        .use { it.parseAs<PageDto<MediaItemDto>>() }
-                }.getOrNull()
+            val pageDtos = types.loadAny { mediaType ->
+                client.newCall(searchAnimeRequest(page, query, mediaType))
+                    .awaitSuccess()
+                    .use { it.parseAs<PageDto<MediaItemDto>>() }
             }
 
             // Combine, sort by popularity, then convert to SAnime
@@ -143,7 +145,7 @@ class Mapple :
         val url = apiUrl.toHttpUrl().newBuilder().apply {
             addPathSegment("search")
             addPathSegment(mediaType)
-            addQueryParameter("api_key", TMDB_API_KEY)
+            addQueryParameter("api_key", apiKey)
             addQueryParameter("language", "en-US")
             addQueryParameter("page", page.toString())
             addQueryParameter("query", query)
@@ -178,7 +180,7 @@ class Mapple :
         val url = apiUrl.toHttpUrl().newBuilder().apply {
             addPathSegment("discover")
             addPathSegment(type)
-            addQueryParameter("api_key", TMDB_API_KEY)
+            addQueryParameter("api_key", apiKey)
             addQueryParameter("sort_by", sortBy)
             addQueryParameter("language", "en-US")
             addQueryParameter("page", page.toString())
@@ -211,7 +213,7 @@ class Mapple :
         val url = apiUrl.toHttpUrl().newBuilder().apply {
             addPathSegment(type)
             addPathSegment(id)
-            addQueryParameter("api_key", TMDB_API_KEY)
+            addQueryParameter("api_key", apiKey)
             addQueryParameter("append_to_response", "external_ids")
         }.build()
         return GET(url)
@@ -305,7 +307,7 @@ class Mapple :
             addPathSegment(type)
             addPathSegment(id)
             addPathSegment("recommendations")
-            addQueryParameter("api_key", TMDB_API_KEY)
+            addQueryParameter("api_key", apiKey)
             addQueryParameter("page", "1")
         }.build()
         return GET(url, headers)
@@ -334,7 +336,7 @@ class Mapple :
                         GET(
                             "$apiUrl/tv/${tv.id}/season/${season.seasonNumber}".toHttpUrl()
                                 .newBuilder()
-                                .addQueryParameter("api_key", TMDB_API_KEY)
+                                .addQueryParameter("api_key", apiKey)
                                 .build(),
                         ),
                     ).awaitSuccess().parseAs<TvSeasonDetailDto>()
@@ -383,6 +385,9 @@ class Mapple :
 
     override fun episodeListParse(response: Response): List<SEpisode> = throw UnsupportedOperationException("Not used")
 
+    // Saved episode addresses have no leading slash and carry extra data
+    override fun getEpisodeUrl(episode: SEpisode): String = "$baseUrl/" + episode.url.substringBefore("#").split("/").take(2).joinToString("/")
+
     // ============================ Video Links =============================
     override suspend fun getVideoList(episode: SEpisode): List<Video> {
         val extraDataEncoded = episode.url.split("#").last()
@@ -392,7 +397,7 @@ class Mapple :
             client.newCall(GET("$decryptApi/enc-mapple")).awaitSuccess()
                 .parseAs<SessionResponseDto>().result
         } catch (_: Exception) {
-            throw Exception("Failed to fetch session data")
+            throw Exception("The player's session service is not available. Open the title in WebView")
         }
 
         val hosterSelection = preferences.hostersPref
@@ -457,7 +462,7 @@ class Mapple :
             )
         }
 
-        return videoList
+        return videoList.ifEmpty { throw Exception("None of the enabled hosts returned a video. Open the title in WebView") }
     }
 
     override fun List<Video>.sort(): List<Video> {
@@ -499,6 +504,7 @@ class Mapple :
 
     // ============================== Settings ==============================
     private val SharedPreferences.domainPref by preferences.delegate(PREF_DOMAIN_KEY, PREF_DOMAIN_DEFAULT)
+    private val SharedPreferences.tmdbKeyPref by preferences.delegate(PREF_TMDB_KEY, PREF_TMDB_DEFAULT)
     private val SharedPreferences.latestPref by preferences.delegate(PREF_LATEST_KEY, PREF_LATEST_DEFAULT)
     private val SharedPreferences.qualityPref by preferences.delegate(PREF_QUALITY_KEY, PREF_QUALITY_DEFAULT)
     private val SharedPreferences.subLangPref by preferences.delegate(PREF_SUB_KEY, PREF_SUB_DEFAULT)
@@ -536,6 +542,13 @@ class Mapple :
             entryValues = DOMAIN_VALUES.toList(),
             default = PREF_DOMAIN_DEFAULT,
             summary = "%s",
+        )
+
+        screen.addEditTextPreference(
+            key = PREF_TMDB_KEY,
+            title = "TMDB API Key",
+            summary = "Titles, details and episodes come from themoviedb.org, which needs a (free) API key.",
+            default = PREF_TMDB_DEFAULT,
         )
 
         screen.addListPreference(
@@ -600,6 +613,13 @@ class Mapple :
     }
 
     // ============================= Utilities ==============================
+
+    /** Loads every type at once. One of them may fail, but not all of them. */
+    private suspend fun <T> List<String>.loadAny(load: suspend (String) -> T): List<T> {
+        val results = parallelMap { runCatching { load(it) } }
+        return results.mapNotNull { it.getOrNull() }.ifEmpty { throw results.first().exceptionOrNull()!! }
+    }
+
     private fun parseMediaPage(response: Response): AnimesPage {
         val pageDto = response.parseAs<PageDto<MediaItemDto>>()
         val hasNextPage = pageDto.page < pageDto.totalPages
@@ -633,6 +653,9 @@ class Mapple :
         private const val PREF_DOMAIN_DEFAULT = "https://mapple.fun"
         private val DOMAIN_ENTRIES = arrayOf("mapple.fun", "mapple.uk", "mappl.tv", "mapple.mov")
         private val DOMAIN_VALUES = arrayOf("https://mapple.fun", "https://mapple.uk", "https://mappl.tv", "https://mapple.mov")
+
+        private const val PREF_TMDB_KEY = "pref_tmdb_key"
+        private const val PREF_TMDB_DEFAULT = ""
 
         private const val PREF_LATEST_KEY = "pref_latest"
         private const val PREF_LATEST_DEFAULT = "movie"
