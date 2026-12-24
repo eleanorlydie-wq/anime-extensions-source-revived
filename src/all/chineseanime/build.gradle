@@ -3,7 +3,7 @@ ext {
     extClass = '.ChineseAnime'
     themePkg = 'animestream'
     baseUrl = 'https://chineseanime.in'
-    overrideVersionCode = 27
+    overrideVersionCode = 28
 }
 
 apply plugin: "kei.plugins.extension.legacy"
@@ -13,4 +13,7 @@ dependencies {
     implementation(project(":lib:streamwishextractor"))
     implementation(project(":lib:vidhideextractor"))
     implementation(project(":lib:playlistutils"))
+    implementation(project(":lib:rumbleextractor"))
+    implementation(project(":lib:okruextractor"))
+    implementation(project(":lib:streamplayextractor"))
 }

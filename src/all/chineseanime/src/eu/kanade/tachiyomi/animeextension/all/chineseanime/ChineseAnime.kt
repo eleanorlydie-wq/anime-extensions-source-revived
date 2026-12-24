@@ -3,6 +3,9 @@ package eu.kanade.tachiyomi.animeextension.all.chineseanime
 import android.content.SharedPreferences
 import androidx.preference.PreferenceScreen
 import aniyomi.lib.dailymotionextractor.DailymotionExtractor
+import aniyomi.lib.okruextractor.OkruExtractor
+import aniyomi.lib.rumbleextractor.RumbleExtractor
+import aniyomi.lib.streamplayextractor.StreamPlayExtractor
 import aniyomi.lib.streamwishextractor.StreamWishExtractor
 import aniyomi.lib.vidhideextractor.VidHideExtractor
 import eu.kanade.tachiyomi.animeextension.all.chineseanime.extractors.VatchusExtractor
@@ -18,9 +21,6 @@ class ChineseAnime :
         "https://chineseanime.in",
     ) {
 
-    // =============================== Search ===============================
-    override fun searchAnimeNextPageSelector() = "div.mrgn > a.r"
-
     // =========================== Anime Details ============================
     override val animeDescriptionSelector = ".entry-content"
 
@@ -32,14 +32,20 @@ class ChineseAnime :
     private val streamwishExtractor by lazy { StreamWishExtractor(client, headers) }
     private val vidHideExtractor by lazy { VidHideExtractor(client, headers) }
     private val vatchusExtractor by lazy { VatchusExtractor(client, headers) }
+    private val rumbleExtractor by lazy { RumbleExtractor(client, headers) }
+    private val okruExtractor by lazy { OkruExtractor(client) }
+    private val streamPlayExtractor by lazy { StreamPlayExtractor(client, headers) }
 
     override suspend fun getVideoList(url: String, name: String): List<Video> {
         val prefix = "$name - "
         return when {
             url.contains("dailymotion") -> dailymotionExtractor.videosFromUrl(url, prefix)
-            url.contains("embedwish") -> streamwishExtractor.videosFromUrl(url, prefix)
+            url.contains("embedwish") -> streamwishExtractor.videosFromUrl(url, name)
             url.contains("vatchus") -> vatchusExtractor.videosFromUrl(url, prefix)
-            url.contains("donghua.xyz/v/") -> vidHideExtractor.videosFromUrl(url) { "$prefix $it" }
+            url.contains("donghua.xyz/v/") -> vidHideExtractor.videosFromUrl(url) { prefix + it }
+            url.contains("rumble.com") -> rumbleExtractor.videosFromUrl(url, "$name -")
+            url.contains("ok.ru") -> okruExtractor.videosFromUrl(url, "$name -")
+            url.contains("streamplay") -> streamPlayExtractor.videosFromUrl(url, "$name -")
             else -> emptyList()
         }
     }
