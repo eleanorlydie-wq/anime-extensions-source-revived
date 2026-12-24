@@ -17,13 +17,14 @@ data class PopularPaginationDto(val pagination: PopularData) {
 data class ItemInfo(
     val poster: String?,
     val backdrop: String?,
-    val description: String = "",
+    val description: String? = null,
     @Serializable(with = StringSerializer::class)
     val id: String,
     val name: String,
     val genres: List<GenreDto> = emptyList(),
 ) {
-    val thumbnail by lazy { poster ?: backdrop }
+    // The API links the images in their original size, which can take more than 1 MB each
+    val thumbnail by lazy { (poster ?: backdrop)?.replace("/t/p/original/", "/t/p/w500/") }
 }
 
 @Serializable
@@ -60,12 +61,12 @@ data class SeasonPaginationDto(val pagination: SeasonListDto)
 data class SeasonDto(val number: Int)
 
 @Serializable
-data class EpisodeListDto(val episodes: EpisodesDataDto) {
+data class EpisodePaginationDto(val pagination: EpisodesDataDto) {
     @Serializable
-    data class EpisodesDataDto(val data: List<EpisodeDto>)
+    data class EpisodesDataDto(val data: List<EpisodeDto>, val next_page: Int? = null)
 
     @Serializable
-    data class EpisodeDto(val name: String, val episode_number: Int)
+    data class EpisodeDto(val name: String? = null, val episode_number: Int)
 }
 
 @Serializable
@@ -78,7 +79,7 @@ data class VideoResponseDto(
 data class VideoListDto(val videos: List<VideoDto> = emptyList())
 
 @Serializable
-data class VideoDto(val name: String, val src: String)
+data class VideoDto(val src: String? = null)
 
 object StringSerializer : JsonTransformingSerializer<String>(String.serializer()) {
     override fun transformDeserialize(element: JsonElement) = when (element) {

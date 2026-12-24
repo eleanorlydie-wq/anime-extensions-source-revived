@@ -4,18 +4,16 @@ import androidx.preference.ListPreference
 import androidx.preference.MultiSelectListPreference
 import androidx.preference.PreferenceScreen
 import aniyomi.lib.streamtapeextractor.StreamTapeExtractor
-import aniyomi.lib.streamwishextractor.StreamWishExtractor
-import aniyomi.lib.vidguardextractor.VidGuardExtractor
-import aniyomi.lib.vidhideextractor.VidHideExtractor
+import aniyomi.lib.uqloadextractor.UqloadExtractor
+import aniyomi.lib.vidaraextractor.VidaraExtractor
 import eu.kanade.tachiyomi.animeextension.de.moflixstream.dto.AnimeDetailsDto
-import eu.kanade.tachiyomi.animeextension.de.moflixstream.dto.EpisodeListDto
 import eu.kanade.tachiyomi.animeextension.de.moflixstream.dto.EpisodePageDto
+import eu.kanade.tachiyomi.animeextension.de.moflixstream.dto.EpisodePaginationDto
 import eu.kanade.tachiyomi.animeextension.de.moflixstream.dto.ItemInfo
 import eu.kanade.tachiyomi.animeextension.de.moflixstream.dto.PopularPaginationDto
 import eu.kanade.tachiyomi.animeextension.de.moflixstream.dto.SearchDto
 import eu.kanade.tachiyomi.animeextension.de.moflixstream.dto.SeasonPaginationDto
 import eu.kanade.tachiyomi.animeextension.de.moflixstream.dto.VideoResponseDto
-import eu.kanade.tachiyomi.animeextension.de.moflixstream.extractors.UnpackerExtractor
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
@@ -28,6 +26,9 @@ import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parallelCatchingFlatMapBlocking
 import keiyoushi.utils.parseAs
 import okhttp3.Headers
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Request
 import okhttp3.Response
 
 class MoflixStream :
@@ -68,10 +69,14 @@ class MoflixStream :
     override fun latestUpdatesRequest(page: Int) = throw UnsupportedOperationException()
 
     // =============================== Search ===============================
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList) = GET(
-        "$apiUrl/search/$query?query=$query",
-        headers = Headers.headersOf("referer", "$baseUrl/search/$query"),
-    )
+    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+        val url = "$apiUrl/search".toHttpUrl().newBuilder()
+            .addPathSegment(query)
+            .addQueryParameter("query", query)
+            .build()
+        val referer = "$baseUrl/search".toHttpUrl().newBuilder().addPathSegment(query).build()
+        return GET(url, Headers.headersOf("referer", referer.toString()))
+    }
 
     override fun searchAnimeParse(response: Response): AnimesPage {
         val data = response.parseAs<SearchDto>()
@@ -118,20 +123,23 @@ class MoflixStream :
                     }
                 }
 
-                seasonsList.flatMap { season ->
+                seasonsList.sortedByDescending { it.number }.flatMap { season ->
                     val seasonNum = season.number
-                    val episodesRequest = GET("$seasonsUrl/$seasonNum?load=episodes,primaryVideo", headers)
-                    val episodesData = client.newCall(episodesRequest).execute()
-                        .parseAs<EpisodeListDto>()
-                        .episodes
-                        .data
-                        .reversed()
+                    val episodesData = buildList {
+                        var nextPage: Int? = 1
+                        while (nextPage != null) {
+                            val req = GET("$seasonsUrl/$seasonNum/episodes?perPage=100&page=$nextPage", headers)
+                            val res = client.newCall(req).execute().parseAs<EpisodePaginationDto>()
+                            addAll(res.pagination.data)
+                            nextPage = res.pagination.next_page
+                        }
+                    }
 
-                    episodesData.map { episode ->
+                    episodesData.reversed().map { episode ->
                         SEpisode.create().apply {
                             val epNum = episode.episode_number
                             episode_number = epNum.toFloat()
-                            name = "Staffel $seasonNum Folge $epNum : " + episode.name
+                            name = "Staffel $seasonNum Folge $epNum" + episode.name?.let { " : $it" }.orEmpty()
                             setUrlWithoutDomain("$seasonsUrl/$seasonNum/episodes/$epNum?load=videos,compactCredits,primaryVideo")
                         }
                     }
@@ -142,75 +150,54 @@ class MoflixStream :
 
     // ============================ Video Links =============================
     private val streamtapeExtractor by lazy { StreamTapeExtractor(client) }
-    private val vidHideExtractor by lazy { VidHideExtractor(client, headers) }
-    private val vidguardExtractor by lazy { VidGuardExtractor(client) }
-    private val streamwishExtractor by lazy { StreamWishExtractor(client, headers) }
-    private val luluExtractor by lazy { UnpackerExtractor(client, headers) }
+    private val uqloadExtractor by lazy { UqloadExtractor(client) }
+    private val vidaraExtractor by lazy { VidaraExtractor(client, headers) }
 
     override fun videoListParse(response: Response): List<Video> {
-        val selection = preferences.getStringSet(PREF_HOSTER_SELECTION_KEY, PREF_HOSTER_SELECTION_DEFAULT)!!
+        val selection = preferences.getStringSet(PREF_SERVERS_KEY, PREF_SERVERS_DEFAULT)!!
         val data = response.parseAs<VideoResponseDto>().run { episode ?: title }
 
-        return data!!.videos.parallelCatchingFlatMapBlocking { video ->
-            val name = video.name
-            val url = video.src
-            getVideosFromUrl(url, name, selection)
-        }
+        return data?.videos.orEmpty().mapNotNull { it.src }.distinct().parallelCatchingFlatMapBlocking { url ->
+            getVideosFromUrl(url, selection)
+        }.ifEmpty { throw Exception("Kein unterstützter Hoster hat ein Video geliefert") }
     }
 
-    private suspend fun getVideosFromUrl(url: String, name: String, selection: Set<String>): List<Video> = when {
-        name.contains("Streamtape") && selection.contains("stape") -> {
-            streamtapeExtractor.videoFromUrl(url)?.let(::listOf) ?: emptyList()
-        }
+    // The API names every embed "Mirror <n>", so the server is told apart by its domain name.
+    private suspend fun getVideosFromUrl(url: String, selection: Set<String>): List<Video> {
+        val domain = url.toHttpUrlOrNull()?.host?.substringBeforeLast('.')?.substringAfterLast('.') ?: return emptyList()
+        val server = PREF_SERVERS_VALUES.firstOrNull(domain::startsWith)?.takeIf(selection::contains)
 
-        name.contains("Streamvid") && selection.contains("svid") -> {
-            vidHideExtractor.videosFromUrl(url)
+        return when (server) {
+            "streamtape" -> streamtapeExtractor.videosFromUrl(url)
+            "uqload" -> uqloadExtractor.videosFromUrl(url)
+            "vidara" -> vidaraExtractor.videosFromUrl(url)
+            else -> emptyList()
         }
-
-        name.contains("Highstream") && selection.contains("hstream") -> {
-            vidHideExtractor.videosFromUrl(url) { "Highstream - $it" }
-        }
-
-        name.contains("VidGuard") && selection.contains("vidg") -> {
-            vidguardExtractor.videosFromUrl(url)
-        }
-
-        name.contains("Filelions") && selection.contains("flions") -> {
-            streamwishExtractor.videosFromUrl(url, videoNameGen = { "FileLions - $it" })
-        }
-
-        name.contains("LuluStream") && selection.contains("lstream") -> {
-            luluExtractor.videosFromUrl(url, "LuluStream")
-        }
-
-        else -> emptyList()
     }
 
     override fun List<Video>.sort(): List<Video> {
-        val hoster = preferences.getString(PREF_HOSTER_KEY, PREF_HOSTER_DEFAULT)!!
+        val server = preferences.getString(PREF_SERVER_KEY, PREF_SERVER_DEFAULT)!!
 
-        return sortedWith(
-            compareBy { it.quality.contains(hoster) },
-        ).reversed()
+        return sortedByDescending { it.quality.contains(server, true) }
     }
 
     // ============================== Settings ==============================
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         ListPreference(screen.context).apply {
-            key = PREF_HOSTER_KEY
-            title = PREF_HOSTER_TITLE
-            entries = PREF_HOSTER_ENTRIES
-            entryValues = PREF_HOSTER_VALUES
-            setDefaultValue(PREF_HOSTER_DEFAULT)
+            key = PREF_SERVER_KEY
+            title = PREF_SERVER_TITLE
+            entries = PREF_SERVERS_ENTRIES
+            entryValues = PREF_SERVERS_VALUES
+            setDefaultValue(PREF_SERVER_DEFAULT)
             summary = "%s"
         }.also(screen::addPreference)
 
         MultiSelectListPreference(screen.context).apply {
-            key = PREF_HOSTER_SELECTION_KEY
-            title = PREF_HOSTER_SELECTION_TITLE
-            entries = PREF_HOSTER_SELECTION_ENTRIES
-            entryValues = PREF_HOSTER_SELECTION_ENTRIES
-            setDefaultValue(PREF_HOSTER_SELECTION_DEFAULT)
+            key = PREF_SERVERS_KEY
+            title = PREF_SERVERS_TITLE
+            entries = PREF_SERVERS_ENTRIES
+            entryValues = PREF_SERVERS_VALUES
+            setDefaultValue(PREF_SERVERS_DEFAULT)
         }.also(screen::addPreference)
     }
 
@@ -227,16 +214,15 @@ class MoflixStream :
     companion object {
         private const val ANIME_URL_QUERIES = "load=images,genres,productionCountries,keywords,videos,primaryVideo,seasons,compactCredits"
 
-        private const val PREF_HOSTER_KEY = "preferred_hoster"
-        private const val PREF_HOSTER_TITLE = "Standard-Hoster"
-        private const val PREF_HOSTER_DEFAULT = "https://streamtape"
-        private val PREF_HOSTER_ENTRIES = arrayOf("Streamtape", "VidGuard", "Streamvid", "Highstream", "Filelions", "LuluStream")
-        private val PREF_HOSTER_VALUES = arrayOf("https://streamtape", "https://moflix-stream", "https://streamvid", "https://highstream", "https://moflix-stream", "https://luluvdo")
+        private val PREF_SERVERS_ENTRIES = arrayOf("Streamtape", "Uqload", "Vidara")
+        private val PREF_SERVERS_VALUES = arrayOf("streamtape", "uqload", "vidara")
 
-        private const val PREF_HOSTER_SELECTION_KEY = "hoster_selection"
-        private const val PREF_HOSTER_SELECTION_TITLE = "auswählen"
-        private val PREF_HOSTER_SELECTION_ENTRIES = arrayOf("Streamtape", "VidGuard", "Streamvid", "Highstream", "Filelions", "LuluStream")
-        private val PREF_HOSTER_SELECTION_VALUES = arrayOf("stape", "vidg", "svid", "hstream", "flions", "lstream")
-        private val PREF_HOSTER_SELECTION_DEFAULT by lazy { PREF_HOSTER_SELECTION_VALUES.toSet() }
+        private const val PREF_SERVER_KEY = "preferred_server"
+        private const val PREF_SERVER_TITLE = "Standard-Hoster"
+        private const val PREF_SERVER_DEFAULT = "streamtape"
+
+        private const val PREF_SERVERS_KEY = "enabled_servers"
+        private const val PREF_SERVERS_TITLE = "Hoster auswählen"
+        private val PREF_SERVERS_DEFAULT = PREF_SERVERS_VALUES.toSet()
     }
 }
