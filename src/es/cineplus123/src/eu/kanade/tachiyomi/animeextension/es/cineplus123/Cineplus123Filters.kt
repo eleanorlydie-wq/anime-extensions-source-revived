@@ -5,6 +5,8 @@ import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 
 object Cineplus123Filters {
 
+    const val LAST_YEAR = 2026
+
     open class UriPartFilter(
         displayName: String,
         private val vals: Array<Pair<String, String>>,
@@ -22,7 +24,6 @@ object Cineplus123Filters {
         (it as UriPartFilter).toUriPart()
     }
 
-    class InvertedResultsFilter : AnimeFilter.CheckBox("Invertir resultados", false)
     class TypeFilter : UriPartFilter("Tipo", AnimesOnlineNinjaData.TYPES)
 
     class GenreFilter : UriPartFilter("Generos", AnimesOnlineNinjaData.GENRES)
@@ -44,7 +45,6 @@ object Cineplus123Filters {
     private inline fun <reified R> AnimeFilter.Group<UriPartFilter>.getItemUri(): String = state.first { it is R }.toUriPart()
 
     val FILTER_LIST get() = AnimeFilterList(
-        InvertedResultsFilter(),
         TypeFilter(),
         AnimeFilter.Separator(),
         AnimeFilter.Header("Estos filtros no afectan a la busqueda por texto"),
@@ -52,7 +52,6 @@ object Cineplus123Filters {
     )
 
     data class FilterSearchParams(
-        val isInverted: Boolean = false,
         val type: String = "",
         val genre: String = "",
         val language: String = "",
@@ -66,7 +65,6 @@ object Cineplus123Filters {
         val others = filters.getFirst<OtherOptionsGroup>()
 
         return FilterSearchParams(
-            filters.getFirst<InvertedResultsFilter>().state,
             filters.asUriPart<TypeFilter>(),
             others.getItemUri<GenreFilter>(),
             others.getItemUri<LanguageFilter>(),
@@ -125,14 +123,13 @@ object Cineplus123Filters {
             Pair("subtitulado", "subtitulado"),
         )
 
-        val YEARS = arrayOf(EVERY) + (2024 downTo 1979).map {
+        val YEARS = arrayOf(EVERY) + (LAST_YEAR downTo 1979).map {
             Pair(it.toString(), it.toString())
         }.toTypedArray()
 
         val MOVIES = arrayOf(
             EVERY,
             Pair("pelicula", "pelicula"),
-            Pair("series", "series de tv"),
             Pair("pelicula-de-tv", "pelicula-de-tv"),
             Pair("peliculas-cristianas", "peliculas-cristianas"),
             Pair("peliculas-de-halloween", "peliculas-de-halloween"),

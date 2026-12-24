@@ -5,6 +5,7 @@ import androidx.preference.PreferenceScreen
 import aniyomi.lib.streamwishextractor.StreamWishExtractor
 import aniyomi.lib.universalextractor.UniversalExtractor
 import aniyomi.lib.uqloadextractor.UqloadExtractor
+import aniyomi.lib.vidaraextractor.VidaraExtractor
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.multisrc.dooplay.DooPlay
@@ -13,11 +14,13 @@ import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.util.asJsoup
 import keiyoushi.utils.bodyString
-import keiyoushi.utils.catchingFlatMapBlocking
+import keiyoushi.utils.parallelCatchingFlatMap
+import keiyoushi.utils.parallelCatchingFlatMapBlocking
 import okhttp3.FormBody
 import okhttp3.Request
 import okhttp3.Response
 import org.jsoup.nodes.Element
+import java.net.URLEncoder
 
 class Cineplus123 :
     DooPlay(
@@ -26,13 +29,13 @@ class Cineplus123 :
         "https://cineplus123.org",
     ) {
     // ============================== Popular ===============================
-    override fun popularAnimeRequest(page: Int) = GET("$baseUrl/tendencias/$page")
+    override fun popularAnimeRequest(page: Int) = GET("$baseUrl/tendencias/page/$page/", headers)
 
     override fun popularAnimeSelector() = latestUpdatesSelector()
 
     override fun popularAnimeNextPageSelector() = latestUpdatesNextPageSelector()
 
-    override fun latestUpdatesRequest(page: Int) = GET("$baseUrl/ano/2024/page/$page", headers)
+    override fun latestUpdatesRequest(page: Int) = GET("$baseUrl/ano/${Cineplus123Filters.LAST_YEAR}/page/$page/", headers)
 
     override fun videoListSelector() = "li.dooplay_player_option" // ul#playeroptionsul
 
@@ -43,23 +46,37 @@ class Cineplus123 :
 
     private val uqloadExtractor by lazy { UqloadExtractor(client) }
     private val streamWishExtractor by lazy { StreamWishExtractor(client, headers) }
+    private val vidaraExtractor by lazy { VidaraExtractor(client, headers) }
     private val universalExtractor by lazy { UniversalExtractor(client) }
 
     // ============================ Video Links =============================
     override fun videoListParse(response: Response): List<Video> {
-        val document = response.asJsoup()
-        val players = document.select("ul#playeroptionsul li")
-        return players.catchingFlatMapBlocking { player ->
-            val name = player.selectFirst("span.title")!!.text()
-            val url = getPlayerUrl(player)
-                ?: return@catchingFlatMapBlocking emptyList()
-            extractVideos(url, name)
-        }
+        // The first option of a movie is its trailer, on YouTube.
+        val players = response.asJsoup()
+            .select("ul#playeroptionsul li:not([data-nume=trailer])")
+            .parallelCatchingFlatMapBlocking { player ->
+                val name = player.selectFirst("span.title")!!.text()
+                listOfNotNull(getPlayerUrl(player)?.takeIf { DEAD_HOST !in it }?.let { name to it })
+            }
+
+        // Every host without an extractor is watched in a WebView, which takes up to 10 seconds
+        // each: do that one by one, and only for a language the other hosts have nothing for.
+        return players.groupBy({ it.first }, { it.second }).entries
+            .parallelCatchingFlatMapBlocking { (lang, urls) ->
+                val (direct, others) = urls.partition { url -> DIRECT_HOSTS.any { it in url } }
+
+                direct.parallelCatchingFlatMap { extractVideos(it, lang) }.ifEmpty {
+                    others.firstNotNullOfOrNull { url ->
+                        runCatching { extractVideos(url, lang) }.getOrNull()?.takeIf { it.isNotEmpty() }
+                    }.orEmpty()
+                }
+            }.ifEmpty { throw Exception("No player of this title works at the moment") }
     }
 
     private suspend fun extractVideos(url: String, lang: String): List<Video> = when {
         "uqload" in url -> uqloadExtractor.videosFromUrl(url, "$lang -")
         "strwish" in url -> streamWishExtractor.videosFromUrl(url, lang)
+        "vidara" in url -> vidaraExtractor.videosFromUrl(url, "$lang - Vidara - ")
         else -> universalExtractor.videosFromUrl(url, headers, prefix = lang)
     }
 
@@ -87,51 +104,27 @@ class Cineplus123 :
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val params = Cineplus123Filters.getSearchParameters(filters)
         val path = when {
-            params.genre.isNotBlank() -> {
-                if (params.genre in listOf("tendencias", "ratings", "series-de-tv", "peliculas")) {
-                    "/${params.genre}"
-                } else {
-                    "/genero/${params.genre}"
-                }
-            }
+            query.isNotBlank() -> "/?s=${URLEncoder.encode(query, "UTF-8")}"
+
+            params.genre.isNotBlank() -> "/genero/${params.genre}"
 
             params.language.isNotBlank() -> "/genero/${params.language}"
 
             params.year.isNotBlank() -> "/ano/${params.year}"
 
-            params.movie.isNotBlank() -> {
-                if (params.movie == "Peliculas") {
-                    "/peliculas"
-                } else {
-                    "/genero/${params.movie}"
-                }
-            }
+            params.movie.isNotBlank() -> "/genero/${params.movie}"
 
-            else -> buildString {
-                append(
-                    when {
-                        query.isNotBlank() -> "/?s=$query"
-                        else -> "/"
-                    },
-                )
-
-                append(
-                    when (params.type) {
-                        "serie" -> "serie-de-tv"
-                        "pelicula" -> "peliculas"
-                        else -> "tendencias"
-                    },
-
-                )
-
-                if (params.isInverted) append("&orden=asc")
+            else -> when (params.type) {
+                "serie" -> "/serie-de-tv"
+                "pelicula" -> "/peliculas"
+                else -> "/tendencias"
             }
         }
 
         return if (path.startsWith("/?s=")) {
-            GET("$baseUrl/page/$page$path")
+            GET("$baseUrl/page/$page$path", headers)
         } else {
-            GET("$baseUrl$path/page/$page")
+            GET("$baseUrl$path/page/$page/", headers)
         }
     }
 
@@ -191,6 +184,10 @@ class Cineplus123 :
     override val prefQualityEntries = prefQualityValues
 
     companion object {
+        private val DIRECT_HOSTS = listOf("uqload", "strwish", "vidara")
+
+        // A parked domain now, the WebView would wait for it in vain
+        private const val DEAD_HOST = "sbface"
         private const val PREF_LANG_KEY = "preferred_lang"
         private const val PREF_LANG_TITLE = "Preferred language"
         private const val PREF_LANG_DEFAULT = "LATINO"
