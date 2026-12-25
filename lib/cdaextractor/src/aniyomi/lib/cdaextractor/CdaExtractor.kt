@@ -5,7 +5,8 @@ import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.util.asJsoup
-import keiyoushi.utils.toJsonRequestBody
+import keiyoushi.utils.parallelCatchingFlatMapBlocking
+import keiyoushi.utils.toJsonBody
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.Headers
@@ -13,8 +14,14 @@ import okhttp3.OkHttpClient
 import uy.kohesive.injekt.injectLazy
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.TimeUnit
 
-class CdaExtractor(private val client: OkHttpClient) {
+class CdaExtractor(client: OkHttpClient) {
+
+    private val client = client.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .build()
 
     private val json: Json by injectLazy()
 
@@ -34,22 +41,27 @@ class CdaExtractor(private val client: OkHttpClient) {
 
         if (document.toString().contains(deletedMessage)) return emptyList()
 
-        val data = json.decodeFromString<PlayerData>(
-            document.selectFirst("div[player_data]")!!.attr("player_data"),
-        )
+        val playerData = document.selectFirst("div[player_data]") ?: return emptyList()
+
+        val data = json.decodeFromString<PlayerData>(playerData.attr("player_data"))
+
+        val file = data.video.file.orEmpty()
+        val hlsUrl = data.video.manifest_apple.orEmpty()
 
         // Newer uploads carry no progressive file, only HLS and DASH manifests.
-        if (data.video.file.isBlank() && data.video.manifest_apple.isNotBlank()) {
+        if (file.isBlank() && hlsUrl.isNotBlank()) {
             return PlaylistUtils(client, headers).extractFromHls(
-                data.video.manifest_apple,
+                hlsUrl,
                 videoNameGen = { "${prefix}cda.pl - $it" },
             )
         }
 
-        return data.video.qualities.map { quality ->
-            if (quality.value == data.video.quality && quality.value != "lq") {
-                val videoUrl = decryptFile(data.video.file)
-                Video(videoUrl, "${prefix}cda.pl - ${quality.key}", videoUrl)
+        return data.video.qualities.entries.parallelCatchingFlatMapBlocking { quality ->
+            val isFileQuality = file.isNotBlank() && quality.value == data.video.quality
+            val videoUrl = if (isFileQuality && file.startsWith("http")) {
+                file
+            } else if (isFileQuality && quality.value != "lq") {
+                decryptFile(file)
             } else {
                 val jsonBody = """
                     {
@@ -64,7 +76,7 @@ class CdaExtractor(private val client: OkHttpClient) {
                             {}
                         ]
                     }
-                """.trimIndent().toJsonRequestBody()
+                """.trimIndent().toJsonBody()
                 val postHeaders = Headers.headersOf(
                     "Content-Type",
                     "application/json",
@@ -77,8 +89,9 @@ class CdaExtractor(private val client: OkHttpClient) {
                 val parsed = json.decodeFromString<PostResponse>(
                     response.body.string(),
                 )
-                Video(parsed.result.resp, "${prefix}cda.pl - ${quality.key}", parsed.result.resp)
+                parsed.result.resp
             }
+            listOf(Video(videoUrl, "${prefix}cda.pl - ${quality.key}", videoUrl))
         }
     }
 
@@ -113,8 +126,8 @@ class CdaExtractor(private val client: OkHttpClient) {
         @Serializable
         data class VideoObject(
             val id: String,
-            val file: String = "",
-            val manifest_apple: String = "",
+            val file: String? = null,
+            val manifest_apple: String? = null,
             val quality: String,
             val qualities: Map<String, String>,
             val ts: Int,
