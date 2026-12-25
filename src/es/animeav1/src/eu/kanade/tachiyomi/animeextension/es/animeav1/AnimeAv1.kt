@@ -6,6 +6,7 @@ import androidx.preference.PreferenceScreen
 import aniyomi.lib.doodextractor.DoodExtractor
 import aniyomi.lib.mp4uploadextractor.Mp4uploadExtractor
 import aniyomi.lib.pixeldrainextractor.PixelDrainExtractor
+import aniyomi.lib.streamtapeextractor.StreamTapeExtractor
 import aniyomi.lib.streamwishextractor.StreamWishExtractor
 import aniyomi.lib.universalextractor.UniversalExtractor
 import aniyomi.lib.vidhideextractor.VidHideExtractor
@@ -26,6 +27,7 @@ import okhttp3.Request
 import okhttp3.Response
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 class AnimeAv1 :
     AnimeHttpSource(),
@@ -42,6 +44,9 @@ class AnimeAv1 :
     private val preferences: SharedPreferences by getPreferencesLazy()
 
     companion object {
+        // Download pages and players that no extractor can read
+        private val UNSUPPORTED_LINKS = listOf("mega.nz", "transfer.it", "1fichier.com", "uns.bio", "byse", "streamtape.com/v/")
+
         private const val PREF_QUALITY_KEY = "preferred_quality"
         private const val PREF_QUALITY_DEFAULT = "1080"
         private val QUALITY_LIST = arrayOf("1080", "720", "480", "360")
@@ -117,7 +122,8 @@ class AnimeAv1 :
 
     override fun episodeListParse(response: Response): List<SEpisode> {
         val doc = response.useAsJsoup()
-        val script = doc.selectFirst("script:containsData(node_ids)")?.data().orEmpty()
+        val script = doc.selectFirst("script:containsData(node_ids)")?.data()
+            ?: throw Exception("No se encontró la lista de episodios")
         val episodeListRegex = """episodes\s*:\s*\[([^]]*)]""".toRegex()
         val episodeRegex = """\{\s*id\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*,\s*number\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*\}""".toRegex()
         val baseUrl = doc.location().substringBefore("?").substringBefore("#")
@@ -139,7 +145,8 @@ class AnimeAv1 :
 
     override fun videoListParse(response: Response): List<Video> {
         val doc = response.useAsJsoup()
-        val script = doc.selectFirst("script:containsData(node_ids)")?.data() ?: return emptyList()
+        val script = doc.selectFirst("script:containsData(node_ids)")?.data()
+            ?: throw Exception("Este episodio no tiene servidores")
 
         val jsonRegex = Regex("""\{\s*server\s*:\s*"([^"]*)"\s*,\s*url\s*:\s*"([^"]*)"\s*\}""")
         val subRegex = Regex("""SUB\s*:\s*\[([^]]*)]""")
@@ -154,24 +161,33 @@ class AnimeAv1 :
                     type,
                 )
             }
-            .distinctBy { it.first }.toList()
+            // The download list names the same Mp4Upload file without "embed-"
+            .distinctBy { it.first.replace("/embed-", "/").removeSuffix(".html") }
+            .filterNot { (url) -> UNSUPPORTED_LINKS.any { it in url } }
+            .toList()
 
         val dubServers = processMatches(dubRegex, "DUB")
         val subServers = processMatches(subRegex, "SUB")
 
         return (dubServers + subServers).parallelCatchingFlatMapBlocking { (url, server, type) ->
             serverVideoResolver(url, type, server)
-        }
+        }.ifEmpty { throw Exception("Ningún servidor compatible respondió para este episodio") }
     }
 
     /*--------------------------------Video extractors------------------------------------*/
-    private val voeExtractor by lazy { VoeExtractor(client, headers) }
+    // The list is only shown once every server has answered, so a dead host must not hold it up.
+    private val serverClient by lazy {
+        client.newBuilder().connectTimeout(5, TimeUnit.SECONDS).callTimeout(10, TimeUnit.SECONDS).build()
+    }
+
+    private val voeExtractor by lazy { VoeExtractor(serverClient, headers) }
     private val pixelDrainExtractor by lazy { PixelDrainExtractor() }
-    private val mp4uploadExtractor by lazy { Mp4uploadExtractor(client) }
-    private val streamWishExtractor by lazy { StreamWishExtractor(client, headers) }
-    private val vidHideExtractor by lazy { VidHideExtractor(client, headers) }
-    private val yourUploadExtractor by lazy { YourUploadExtractor(client) }
-    private val doodExtractor by lazy { DoodExtractor(client) }
+    private val mp4uploadExtractor by lazy { Mp4uploadExtractor(serverClient) }
+    private val streamWishExtractor by lazy { StreamWishExtractor(serverClient, headers) }
+    private val vidHideExtractor by lazy { VidHideExtractor(serverClient, headers) }
+    private val yourUploadExtractor by lazy { YourUploadExtractor(serverClient) }
+    private val doodExtractor by lazy { DoodExtractor(serverClient) }
+    private val streamTapeExtractor by lazy { StreamTapeExtractor(serverClient) }
     private val universalExtractor by lazy { UniversalExtractor(client) }
 
     private suspend fun serverVideoResolver(url: String, prefix: String = "", serverName: String? = ""): List<Video> {
@@ -188,6 +204,7 @@ class AnimeAv1 :
             "streamwish" -> streamWishExtractor.videosFromUrl(url, videoNameGen = { "$prefix StreamWish:$it" })
             "filelions" -> streamWishExtractor.videosFromUrl(url, videoNameGen = { "$prefix FileLions:$it" })
             "doodstream" -> doodExtractor.videosFromUrl(url, prefix)
+            "streamtape" -> streamTapeExtractor.videosFromUrl(url, "$prefix StreamTape")
             "vidhide" -> {
                 val urlLower = url.lowercase(Locale.ROOT)
                 val sourceLower = source.lowercase(Locale.ROOT)
@@ -211,6 +228,7 @@ class AnimeAv1 :
         "streamwish" to listOf("wishembed", "streamwish", "strwish", "wish", "Kswplayer", "Swhoi", "Multimovies", "Uqloads", "neko-stream", "swdyu", "iplayerhls", "streamgg"),
         "filelions" to listOf("filelions", "lion", "fviplions"),
         "doodstream" to listOf("doodstream", "dood.", "ds2play", "doods.", "ds2play", "ds2video", "dooood", "d000d", "d0000d"),
+        "streamtape" to listOf("streamtape"),
         "yourupload" to listOf("yourupload", "upload"),
         "vidhide" to listOf("ahvsh", "streamhide", "guccihide", "streamvid", "vidhide", "kinoger", "smoothpre", "dhtpre", "peytonepre", "earnvids", "ryderjet"),
     )
