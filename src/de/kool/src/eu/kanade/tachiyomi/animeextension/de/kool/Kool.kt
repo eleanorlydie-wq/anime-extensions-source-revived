@@ -380,45 +380,49 @@ class Kool :
         val videoList = mutableListOf<Video>()
         val hosterSelection = preferences.getStringSet("hoster_selection", setOf("voe", "stape", "vidoza", "clip", "fmoon"))
         for (item in array) {
-            when {
-                item.jsonObject["url"]!!.jsonPrimitive.content.contains("https://voe") ||
-                    (item.jsonObject["url"]!!.jsonPrimitive.content.contains("scatch176duplicities") && hosterSelection?.contains("voe") == true) -> {
-                    val videoUrl = item.jsonObject["url"]!!.jsonPrimitive.content
-                    videoList.addAll(VoeExtractor(client, headers).videosFromUrl(videoUrl))
-                }
+            try {
+                when {
+                    item.jsonObject["url"]!!.jsonPrimitive.content.contains("https://voe") ||
+                        (item.jsonObject["url"]!!.jsonPrimitive.content.contains("scatch176duplicities") && hosterSelection?.contains("voe") == true) -> {
+                        val videoUrl = item.jsonObject["url"]!!.jsonPrimitive.content
+                        videoList.addAll(VoeExtractor(client, headers).videosFromUrl(videoUrl))
+                    }
 
-                item.jsonObject["url"]!!.jsonPrimitive.content.contains("https://clipboard") && hosterSelection?.contains("clip") == true -> {
-                    val videoUrl = item.jsonObject["url"]!!.jsonPrimitive.content
-                    val video = Video(videoUrl, "Clipboard", videoUrl)
-                    videoList.add(video)
-                }
+                    item.jsonObject["url"]!!.jsonPrimitive.content.contains("https://clipboard") && hosterSelection?.contains("clip") == true -> {
+                        val videoUrl = item.jsonObject["url"]!!.jsonPrimitive.content
+                        val video = Video(videoUrl, "Clipboard", videoUrl)
+                        videoList.add(video)
+                    }
 
-                item.jsonObject["url"]!!.jsonPrimitive.content.contains("https://streamtape") && hosterSelection?.contains("stape") == true -> {
-                    val videoUrl = item.jsonObject["url"]!!.jsonPrimitive.content
-                    val video = StreamTapeExtractor(client).videoFromUrl(videoUrl)
-                    if (video != null) {
+                    item.jsonObject["url"]!!.jsonPrimitive.content.contains("https://streamtape") && hosterSelection?.contains("stape") == true -> {
+                        val videoUrl = item.jsonObject["url"]!!.jsonPrimitive.content
+                        val video = StreamTapeExtractor(client).videoFromUrl(videoUrl)
+                        if (video != null) {
+                            videoList.add(video)
+                        }
+                    }
+
+                    item.jsonObject["url"]!!.jsonPrimitive.content.contains("https://vidoza") && hosterSelection?.contains("vidoza") == true -> {
+                        val videoUrl = item.jsonObject["url"]!!.jsonPrimitive.content
+                        val video = VidozaExtractor(client).videoFromUrl(videoUrl, "Vidoza")
+                        if (video != null) {
+                            videoList.add(video)
+                        }
+                    }
+
+                    item.jsonObject["url"]!!.jsonPrimitive.content.contains("https://filemoon.sx") && hosterSelection?.contains("fmoon") == true -> {
+                        val videoUrl = item.jsonObject["url"]!!.jsonPrimitive.content
+                        videoList.addAll(FilemoonExtractor(client).videosFromUrl(videoUrl))
+                    }
+
+                    response.request.url.toString().contains("kool-cluster/mediahubmx-resolve.json") -> {
+                        val videoUrl = item.jsonObject["url"]!!.jsonPrimitive.content
+                        val video = Video(videoUrl, "TV", videoUrl)
                         videoList.add(video)
                     }
                 }
-
-                item.jsonObject["url"]!!.jsonPrimitive.content.contains("https://vidoza") && hosterSelection?.contains("vidoza") == true -> {
-                    val videoUrl = item.jsonObject["url"]!!.jsonPrimitive.content
-                    val video = VidozaExtractor(client).videoFromUrl(videoUrl, "Vidoza")
-                    if (video != null) {
-                        videoList.add(video)
-                    }
-                }
-
-                item.jsonObject["url"]!!.jsonPrimitive.content.contains("https://filemoon.sx") && hosterSelection?.contains("fmoon") == true -> {
-                    val videoUrl = item.jsonObject["url"]!!.jsonPrimitive.content
-                    videoList.addAll(FilemoonExtractor(client).videosFromUrl(videoUrl))
-                }
-
-                response.request.url.toString().contains("kool-cluster/mediahubmx-resolve.json") -> {
-                    val videoUrl = item.jsonObject["url"]!!.jsonPrimitive.content
-                    val video = Video(videoUrl, "TV", videoUrl)
-                    videoList.add(video)
-                }
+            } catch (e: Exception) {
+                Log.w("Kool", "Skipped a video host that failed", e)
             }
         }
         return videoList.reversed()

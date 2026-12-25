@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.animeextension.id.kuronime
 
 import android.util.Base64
+import android.util.Log
 import androidx.preference.ListPreference
 import androidx.preference.MultiSelectListPreference
 import androidx.preference.PreferenceScreen
@@ -131,31 +132,35 @@ class Kuronime :
                 ).select("iframe[data-src~=.]").attr("data-src")
             }
 
-            when {
-                hosterSelection.contains("animeku") && decoded.contains("animeku.org") -> {
-                    videoList.addAll(AnimekuExtractor(client).getVideosFromUrl(decoded, opt.text()))
-                }
+            try {
+                when {
+                    hosterSelection.contains("animeku") && decoded.contains("animeku.org") -> {
+                        videoList.addAll(AnimekuExtractor(client).getVideosFromUrl(decoded, opt.text()))
+                    }
 
-                hosterSelection.contains("mp4upload") && decoded.contains("mp4upload.com") -> {
-                    val videos = Mp4uploadExtractor(client).videosFromUrl(decoded, headers, suffix = " - ${opt.text()}")
-                    videoList.addAll(videos)
-                }
+                    hosterSelection.contains("mp4upload") && decoded.contains("mp4upload.com") -> {
+                        val videos = Mp4uploadExtractor(client).videosFromUrl(decoded, headers, suffix = " - ${opt.text()}")
+                        videoList.addAll(videos)
+                    }
 
-                hosterSelection.contains("yourupload") && decoded.contains("yourupload.com") -> {
-                    videoList.addAll(YourUploadExtractor(client).videoFromUrl(decoded, headers, opt.text(), "Original - "))
-                }
+                    hosterSelection.contains("yourupload") && decoded.contains("yourupload.com") -> {
+                        videoList.addAll(YourUploadExtractor(client).videoFromUrl(decoded, headers, opt.text(), "Original - "))
+                    }
 
-                hosterSelection.contains("streamlare") && decoded.contains("streamlare.com") -> {
-                    videoList.addAll(StreamlareExtractor(client).videosFromUrl(decoded, suffix = "- " + opt.text()))
-                }
+                    hosterSelection.contains("streamlare") && decoded.contains("streamlare.com") -> {
+                        videoList.addAll(StreamlareExtractor(client).videosFromUrl(decoded, suffix = "- " + opt.text()))
+                    }
 
-                hosterSelection.contains("hxfile") && decoded.contains("hxfile.co") -> {
-                    videoList.addAll(HxFileExtractor(client).getVideoFromUrl(decoded, opt.text()))
-                }
+                    hosterSelection.contains("hxfile") && decoded.contains("hxfile.co") -> {
+                        videoList.addAll(HxFileExtractor(client).getVideoFromUrl(decoded, opt.text()))
+                    }
 
-                hosterSelection.contains("linkbox") && decoded.contains("linkbox.to") -> {
-                    videoList.addAll(LinkBoxExtractor(client).videosFromUrl(decoded, opt.text()))
+                    hosterSelection.contains("linkbox") && decoded.contains("linkbox.to") -> {
+                        videoList.addAll(LinkBoxExtractor(client).videosFromUrl(decoded, opt.text()))
+                    }
                 }
+            } catch (e: Exception) {
+                Log.w("Kuronime", "Skipped a video host that failed", e)
             }
         }
 

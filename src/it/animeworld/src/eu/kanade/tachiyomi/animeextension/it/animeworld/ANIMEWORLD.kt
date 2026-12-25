@@ -16,7 +16,7 @@ import eu.kanade.tachiyomi.animesource.online.ParsedAnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.util.asJsoup
 import keiyoushi.utils.getPreferencesLazy
-import kotlinx.coroutines.runBlocking
+import keiyoushi.utils.parallelCatchingFlatMapBlocking
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -126,7 +126,7 @@ class ANIMEWORLD :
             }
         }
 
-        val videoList = serverList.flatMap { server ->
+        val videoList = serverList.parallelCatchingFlatMapBlocking { server ->
             val url = server.second
             val url2 = server.first
             when {
@@ -145,7 +145,7 @@ class ANIMEWORLD :
                 }
 
                 url.contains("streamhide") -> {
-                    runBlocking { VidHideExtractor(client, headers).videosFromUrl(url) }
+                    VidHideExtractor(client, headers).videosFromUrl(url)
                 }
 
                 url.contains("vidguard") or url.contains("listeamed") -> {

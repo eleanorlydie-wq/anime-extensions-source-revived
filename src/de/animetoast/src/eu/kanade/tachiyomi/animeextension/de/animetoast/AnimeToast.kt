@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.animeextension.de.animetoast
 
+import android.util.Log
 import androidx.preference.ListPreference
 import androidx.preference.MultiSelectListPreference
 import androidx.preference.PreferenceScreen
@@ -146,47 +147,55 @@ class AnimeToast :
                             val element = newdoc.select("#player-embed")
                             for (elements in element) {
                                 val link = element.select("a").attr("abs:href")
-                                when {
-                                    link.contains("https://voe.sx") && hosterSelection?.contains(
-                                        "voe",
-                                    ) == true -> {
-                                        videoList.addAll(VoeExtractor(client, headers).videosFromUrl(link))
+                                try {
+                                    when {
+                                        link.contains("https://voe.sx") && hosterSelection?.contains(
+                                            "voe",
+                                        ) == true -> {
+                                            videoList.addAll(VoeExtractor(client, headers).videosFromUrl(link))
+                                        }
                                     }
+                                } catch (e: Exception) {
+                                    Log.w("AnimeToast", "Skipped a video host that failed", e)
                                 }
                             }
                             for (elements in element) {
                                 val link = element.select("iframe").attr("abs:src")
-                                when {
-                                    (link.contains("https://dood") || link.contains("https://ds2play")) && hosterSelection?.contains(
-                                        "dood",
-                                    ) == true -> {
-                                        val quality = "DoodStream"
-                                        val video =
-                                            DoodExtractor(client).videoFromUrl(
-                                                link,
-                                                quality,
-                                            )
-                                        if (video != null) {
-                                            videoList.add(video)
+                                try {
+                                    when {
+                                        (link.contains("https://dood") || link.contains("https://ds2play")) && hosterSelection?.contains(
+                                            "dood",
+                                        ) == true -> {
+                                            val quality = "DoodStream"
+                                            val video =
+                                                DoodExtractor(client).videoFromUrl(
+                                                    link,
+                                                    quality,
+                                                )
+                                            if (video != null) {
+                                                videoList.add(video)
+                                            }
+                                        }
+
+                                        link.contains("https://filemoon.sx") && hosterSelection?.contains(
+                                            "fmoon",
+                                        ) == true -> {
+                                            val videos =
+                                                FilemoonExtractor(client).videosFromUrl(link)
+                                            videoList.addAll(videos)
+                                        }
+
+                                        link.contains("mp4upload") && hosterSelection?.contains("mp4u") == true -> {
+                                            val videos =
+                                                Mp4uploadExtractor(client).videosFromUrl(
+                                                    link,
+                                                    headers,
+                                                )
+                                            videoList.addAll(videos)
                                         }
                                     }
-
-                                    link.contains("https://filemoon.sx") && hosterSelection?.contains(
-                                        "fmoon",
-                                    ) == true -> {
-                                        val videos =
-                                            FilemoonExtractor(client).videosFromUrl(link)
-                                        videoList.addAll(videos)
-                                    }
-
-                                    link.contains("mp4upload") && hosterSelection?.contains("mp4u") == true -> {
-                                        val videos =
-                                            Mp4uploadExtractor(client).videosFromUrl(
-                                                link,
-                                                headers,
-                                            )
-                                        videoList.addAll(videos)
-                                    }
+                                } catch (e: Exception) {
+                                    Log.w("AnimeToast", "Skipped a video host that failed", e)
                                 }
                             }
                         }
@@ -211,36 +220,44 @@ class AnimeToast :
                     val element = newdoc.select("#player-embed")
                     for (elements in element) {
                         val link = element.select("a").attr("abs:href")
-                        when {
-                            link.contains("https://voe.sx") && hosterSelection?.contains("voe") == true -> {
-                                videoList.addAll(VoeExtractor(client, headers).videosFromUrl(link))
+                        try {
+                            when {
+                                link.contains("https://voe.sx") && hosterSelection?.contains("voe") == true -> {
+                                    videoList.addAll(VoeExtractor(client, headers).videosFromUrl(link))
+                                }
                             }
+                        } catch (e: Exception) {
+                            Log.w("AnimeToast", "Skipped a video host that failed", e)
                         }
                     }
                     for (elements in element) {
                         val link = element.select("iframe").attr("abs:src")
-                        when {
-                            (link.contains("https://dood") || link.contains("https://ds2play")) && hosterSelection?.contains(
-                                "dood",
-                            ) == true -> {
-                                val quality = "DoodStream"
-                                val video =
-                                    DoodExtractor(client).videoFromUrl(link, quality)
-                                if (video != null) {
-                                    videoList.add(video)
+                        try {
+                            when {
+                                (link.contains("https://dood") || link.contains("https://ds2play")) && hosterSelection?.contains(
+                                    "dood",
+                                ) == true -> {
+                                    val quality = "DoodStream"
+                                    val video =
+                                        DoodExtractor(client).videoFromUrl(link, quality)
+                                    if (video != null) {
+                                        videoList.add(video)
+                                    }
+                                }
+
+                                link.contains("https://filemoon.sx") && hosterSelection?.contains("fmoon") == true -> {
+                                    val videos = FilemoonExtractor(client).videosFromUrl(link)
+                                    videoList.addAll(videos)
+                                }
+
+                                link.contains("mp4upload") && hosterSelection?.contains("mp4u") == true -> {
+                                    val videos =
+                                        Mp4uploadExtractor(client).videosFromUrl(link, headers)
+                                    videoList.addAll(videos)
                                 }
                             }
-
-                            link.contains("https://filemoon.sx") && hosterSelection?.contains("fmoon") == true -> {
-                                val videos = FilemoonExtractor(client).videosFromUrl(link)
-                                videoList.addAll(videos)
-                            }
-
-                            link.contains("mp4upload") && hosterSelection?.contains("mp4u") == true -> {
-                                val videos =
-                                    Mp4uploadExtractor(client).videosFromUrl(link, headers)
-                                videoList.addAll(videos)
-                            }
+                        } catch (e: Exception) {
+                            Log.w("AnimeToast", "Skipped a video host that failed", e)
                         }
                     }
                 }
