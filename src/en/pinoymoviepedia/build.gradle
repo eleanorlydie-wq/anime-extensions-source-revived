@@ -3,7 +3,7 @@ ext {
     extClass = '.PinoyMoviePedia'
     themePkg = 'dooplay'
     baseUrl = 'https://pinoymoviepedia.ru'
-    overrideVersionCode = 11
+    overrideVersionCode = 12
     isNsfw = true
 }
 
