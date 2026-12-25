@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.animeextension.es.flixlatam
 
+import android.net.Uri
 import android.util.Base64
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
@@ -358,31 +359,10 @@ class FlixLatam :
 
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val params = FlixLatamFilters.getSearchParameters(filters)
-        val path = when {
-            params.genre.isNotBlank() -> {
-                if (params.genre in listOf("ratings", "tendencias", "pelicula")) {
-                    "/${params.genre}"
-                } else {
-                    "/genero/${params.genre}"
-                }
-            }
-
-            else -> buildString {
-                append(
-                    when {
-                        query.isNotBlank() -> "/?s=$query"
-                        else -> "/"
-                    },
-                )
-
-                if (params.isInverted) append("&orden=asc")
-            }
-        }
-
-        return if (path.startsWith("/?s=")) {
-            GET("$baseUrl/page/$page$path")
-        } else {
-            GET("$baseUrl$path/page/$page")
+        return when {
+            params.genre.isNotBlank() -> GET("$baseUrl/generos/${params.genre}?page=$page")
+            query.isNotBlank() -> GET("$baseUrl/search?s=${Uri.encode(query)}&page=$page")
+            else -> popularAnimeRequest(page)
         }
     }
 
