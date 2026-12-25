@@ -5,6 +5,7 @@ import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
 import aniyomi.lib.doodextractor.DoodExtractor
 import aniyomi.lib.filemoonextractor.FilemoonExtractor
+import aniyomi.lib.luluextractor.LuluExtractor
 import aniyomi.lib.mixdropextractor.MixDropExtractor
 import aniyomi.lib.mp4uploadextractor.Mp4uploadExtractor
 import aniyomi.lib.okruextractor.OkruExtractor
@@ -23,14 +24,15 @@ import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.util.asJsoup
-import keiyoushi.utils.catchingFlatMapBlocking
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parallelCatchingFlatMapBlocking
+import keiyoushi.utils.parallelFlatMapBlocking
 import keiyoushi.utils.useAsJsoup
 import okhttp3.FormBody
 import okhttp3.Request
 import okhttp3.Response
 import org.jsoup.nodes.Element
+import java.util.concurrent.TimeUnit
 import kotlin.math.ceil
 
 class MonosChinos :
@@ -124,19 +126,18 @@ class MonosChinos :
         val referer = document.location()
         val dt = document.select("#dt")
 
-        val total = dt.attr("data-e").toInt()
+        val total = dt.attr("data-e").toIntOrNull() ?: throw Exception("No se encontró la lista de episodios")
         val perPage = 50.0
         val pages = (total / perPage).ceilPage()
         val i = dt.attr("data-i")
         val u = dt.attr("data-u")
 
-        var pageIdx = 1
-        return (1..pages).parallelCatchingFlatMapBlocking {
+        return (1..pages).parallelFlatMapBlocking { page ->
             val formBody = FormBody.Builder()
                 .add("acc", "episodes")
                 .add("i", i)
                 .add("u", u)
-                .add("p", pageIdx.toString())
+                .add("p", page.toString())
                 .build()
 
             val request = Request.Builder()
@@ -149,7 +150,6 @@ class MonosChinos :
                 .header("referer", referer)
                 .header("x-requested-with", "XMLHttpRequest")
                 .build()
-            pageIdx++
 
             client.newCall(request).awaitSuccess().use { it.getEpisodes() }
         }
@@ -179,28 +179,41 @@ class MonosChinos :
         return serverDocument.select("[data-player]")
             .mapNotNull {
                 runCatching {
-                    String(Base64.decode(it.attr("data-player"), Base64.DEFAULT))
+                    String(Base64.decode(it.attr("data-player"), Base64.DEFAULT)) to it.text()
                 }.getOrNull()
             }
-            .catchingFlatMapBlocking { serverVideoResolver(it) }
+            .parallelCatchingFlatMapBlocking { (url, server) -> serverVideoResolver(url, server) }
+            .ifEmpty { throw Exception("Ningún servidor compatible respondió para este episodio") }
     }
 
     override fun getFilterList(): AnimeFilterList = MonosChinosFilters.FILTER_LIST
 
-    private val voeExtractor by lazy { VoeExtractor(client, headers) }
-    private val streamwishExtractor by lazy { StreamWishExtractor(client, headers) }
-    private val filemoonExtractor by lazy { FilemoonExtractor(client) }
-    private val mixdropExtractor by lazy { MixDropExtractor(client) }
-    private val doodExtractor by lazy { DoodExtractor(client) }
-    private val streamTapeExtractor by lazy { StreamTapeExtractor(client) }
-    private val uqloadExtractor by lazy { UqloadExtractor(client) }
-    private val okruExtractor by lazy { OkruExtractor(client) }
-    private val mp4uploadExtractor by lazy { Mp4uploadExtractor(client) }
+    // The list is only shown once every server has answered, so a dead host must not hold it up.
+    private val serverClient by lazy {
+        client.newBuilder().connectTimeout(5, TimeUnit.SECONDS).callTimeout(10, TimeUnit.SECONDS).build()
+    }
+
+    private val voeExtractor by lazy { VoeExtractor(serverClient, headers) }
+    private val streamwishExtractor by lazy { StreamWishExtractor(serverClient, headers) }
+    private val filemoonExtractor by lazy { FilemoonExtractor(serverClient) }
+    private val mixdropExtractor by lazy { MixDropExtractor(serverClient) }
+    private val doodExtractor by lazy { DoodExtractor(serverClient) }
+    private val luluExtractor by lazy { LuluExtractor(serverClient, headers) }
+    private val streamTapeExtractor by lazy { StreamTapeExtractor(serverClient) }
+    private val uqloadExtractor by lazy { UqloadExtractor(serverClient) }
+    private val okruExtractor by lazy { OkruExtractor(serverClient) }
+    private val mp4uploadExtractor by lazy { Mp4uploadExtractor(serverClient) }
     private val universalExtractor by lazy { UniversalExtractor(client) }
 
-    private suspend fun serverVideoResolver(url: String): List<Video> {
+    private suspend fun serverVideoResolver(url: String, serverName: String): List<Video> {
         val embedUrl = url.lowercase()
+        // The hosts change their domains often, the button text doesn't.
+        val server = serverName.lowercase()
         return when {
+            // These players end on a browser check, which the app would open in a hidden browser.
+            embedUrl.contains("dooodster") || embedUrl.contains("playmogo") || embedUrl.contains("byse") -> emptyList()
+            server.contains("dood") || embedUrl.contains("doood") -> doodExtractor.videosFromUrl(url)
+            server.contains("lulu") || embedUrl.contains("lulu") -> luluExtractor.videosFromUrl(url, prefix = "")
             embedUrl.contains("voe") -> voeExtractor.videosFromUrl(url)
             embedUrl.contains("uqload") -> uqloadExtractor.videosFromUrl(url)
             embedUrl.contains("ok.ru") || embedUrl.contains("okru") -> okruExtractor.videosFromUrl(url)
