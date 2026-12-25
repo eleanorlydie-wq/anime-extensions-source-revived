@@ -69,6 +69,9 @@ class AnimeAv1 :
             "VidHide",
         )
 
+        // Slow to start or often refused, the last one is the least likely to play
+        private val LAST_SERVERS = listOf("YourUpload", "VidHide", "HLS")
+
         private val QUALITY_REGEX = Regex("""(\d+)p""")
     }
 
@@ -176,15 +179,25 @@ class AnimeAv1 :
 
     /*--------------------------------Video extractors------------------------------------*/
     // The list is only shown once every server has answered, so a dead host must not hold it up.
-    private val serverClient by lazy {
-        client.newBuilder().connectTimeout(5, TimeUnit.SECONDS).callTimeout(10, TimeUnit.SECONDS).build()
-    }
+    private val serverClient by lazy { limitedClient(4) }
+
+    private fun limitedClient(readSeconds: Int) = client.newBuilder()
+        // Here and not on the builder, because some of the extractors set longer limits of their own
+        .addInterceptor { chain ->
+            chain.withConnectTimeout(2, TimeUnit.SECONDS)
+                .withReadTimeout(readSeconds, TimeUnit.SECONDS)
+                .proceed(chain.request())
+        }
+        .callTimeout(10, TimeUnit.SECONDS)
+        .build()
 
     private val voeExtractor by lazy { VoeExtractor(serverClient, headers) }
     private val pixelDrainExtractor by lazy { PixelDrainExtractor() }
     private val mp4uploadExtractor by lazy { Mp4uploadExtractor(serverClient) }
     private val streamWishExtractor by lazy { StreamWishExtractor(serverClient, headers) }
-    private val vidHideExtractor by lazy { VidHideExtractor(serverClient, headers) }
+
+    // It names several addresses for the same video, of which one often stays silent
+    private val vidHideExtractor by lazy { VidHideExtractor(limitedClient(2), headers) }
     private val yourUploadExtractor by lazy { YourUploadExtractor(serverClient) }
     private val doodExtractor by lazy { DoodExtractor(serverClient) }
     private val streamTapeExtractor by lazy { StreamTapeExtractor(serverClient) }
@@ -242,6 +255,7 @@ class AnimeAv1 :
                 { it.quality.contains(langPref, true) },
                 { it.quality.contains(server, true) },
                 { it.quality.contains(quality) },
+                { video -> -LAST_SERVERS.indexOfFirst { video.quality.contains(it) } },
                 { QUALITY_REGEX.find(it.quality)?.groupValues?.get(1)?.toIntOrNull() ?: 0 },
             ),
         ).reversed()
