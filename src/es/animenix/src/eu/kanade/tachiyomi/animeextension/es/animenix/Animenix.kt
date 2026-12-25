@@ -149,6 +149,9 @@ class Animenix :
     // ============================ Video Links =============================
     override fun videoListSelector() = "button.animenix-cinema-server-btn[data-embed]"
 
+    override fun videoListParse(response: Response): List<Video> = super.videoListParse(response)
+        .ifEmpty { throw Exception("Ningún servidor compatible respondió para este episodio") }
+
     override suspend fun getHosterUrl(element: Element): String = Jsoup.parse(element.attr("data-embed"), baseUrl)
         .selectFirst("iframe")!!
         .attr("abs:src")
