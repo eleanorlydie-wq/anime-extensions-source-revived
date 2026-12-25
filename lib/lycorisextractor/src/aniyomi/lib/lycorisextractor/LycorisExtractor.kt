@@ -3,34 +3,40 @@ package aniyomi.lib.lycorisextractor
 import android.util.Base64
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.network.awaitSuccess
 import keiyoushi.utils.bodyString
+import keiyoushi.utils.parallelCatchingFlatMap
 import keiyoushi.utils.parseAs
-import keiyoushi.utils.toJsonRequestBody
 import keiyoushi.utils.useAsJsoup
 import kotlinx.serialization.Serializable
 import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
-import org.json.JSONObject
+import java.util.concurrent.TimeUnit
 
-class LycorisExtractor(private val client: OkHttpClient) {
+class LycorisExtractor(client: OkHttpClient) {
+
+    // A silent host must not hold up the video list for longer than this.
+    private val client = client.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .build()
 
     companion object {
         private const val GETLNKURL = "https://www.lycoris.cafe/api/watch/getVideoLink"
 
-        private const val DECRYPTURL = "https://www.lycoris.cafe/api/watch/decryptVideoLink"
+        /** Ends a reply that has to be decoded. */
+        private const val ENCODED_SUFFIX = "LC"
+        private const val ENCODED_SHIFT = 7
 
-        private const val DECRYPT_API_KEY = "303a897d-sd12-41a8-84d1-5e4f5e208878"
+        /** Stands between the addresses of the same file on two hosts. */
+        private const val MIRROR_SEPARATOR = " or "
     }
 
     // Credit: https://github.com/skoruppa/docchi-stremio-addon/blob/main/app/players/lycoris.py
     suspend fun getVideosFromUrl(url: String, headers: Headers, prefix: String): List<Video> {
-        val videos = mutableListOf<Video>()
-
         val document = client.newCall(
             GET(url, headers = headers),
         ).awaitSuccess().useAsJsoup()
@@ -42,51 +48,42 @@ class LycorisExtractor(private val client: OkHttpClient) {
 
         val data = scriptData.body.parseAs<ScriptEpisode>()
 
-        val linkList = fetchAndDecodeVideo(client, headers, data.episodeInfo.id.toString())
+        val linkList = fetchVideoLinks(data.episodeInfo.id.toString())
 
-        linkList.FHD?.takeIf { checkLinks(client, it) }?.let {
-            videos.add(Video(it, "${prefix}lycoris.cafe - 1080p", it))
-        }
-        linkList.HD?.takeIf { checkLinks(client, it) }?.let {
-            videos.add(Video(it, "${prefix}lycoris.cafe - 720p", it))
-        }
-        linkList.SD?.takeIf { checkLinks(client, it) }?.let {
-            videos.add(Video(it, "${prefix}lycoris.cafe - 480p", it))
-        }
-        return videos
+        return listOf("1080p" to linkList.FHD, "720p" to linkList.HD, "480p" to linkList.SD)
+            .filterNot { (_, links) -> links.isNullOrBlank() }
+            .ifEmpty { listOf("1080p" to linkList.Source) }
+            .parallelCatchingFlatMap { (quality, links) ->
+                val link = links.orEmpty().split(MIRROR_SEPARATOR).map { it.trim() }.firstOrNull { checkLink(it) }
+                    ?: return@parallelCatchingFlatMap emptyList()
+                listOf(Video(link, "${prefix}lycoris.cafe - $quality", link))
+            }
     }
 
-    private suspend fun fetchAndDecodeVideo(client: OkHttpClient, headers: Headers, episodeId: String): VideoLinksApi {
-        val decryptHeaders = headers.newBuilder()
-            .add("x-api-key", DECRYPT_API_KEY)
-            .add("Content-Type", "application/json")
-            .build()
-
+    private suspend fun fetchVideoLinks(episodeId: String): VideoLinksApi {
         val url: HttpUrl = GETLNKURL.toHttpUrl().newBuilder()
             .addQueryParameter("id", episodeId)
             .build()
 
-        val encryptedText = client.newCall(GET(url))
-            .awaitSuccess().bodyString()
-
-        val textByte = encryptedText.toByteArray(Charsets.ISO_8859_1)
-
-        val base64Data = Base64.encodeToString(textByte, Base64.DEFAULT)
-
-        val jsonObject = JSONObject()
-        jsonObject.put("encoded", base64Data)
-
-        return client.newCall(POST(DECRYPTURL, headers = decryptHeaders, body = jsonObject.toJsonRequestBody()))
-            .awaitSuccess()
-            .parseAs<VideoLinksApi>()
+        return decodeLinks(client.newCall(GET(url)).awaitSuccess().bodyString()).parseAs<VideoLinksApi>()
     }
 
-    private suspend fun checkLinks(client: OkHttpClient, link: String): Boolean {
-        if (!link.contains("https://")) return false
+    /** The site's player reads its reply the same way: from the end, each character 7 lower, as base64. */
+    private fun decodeLinks(reply: String): String {
+        val encoded = reply.trim()
+        if (!encoded.endsWith(ENCODED_SUFFIX)) return encoded
 
-        client.newCall(GET(link)).await().use { response ->
-            return response.code == 200
-        }
+        val base64 = encoded.removeSuffix(ENCODED_SUFFIX).reversed()
+            .map { it - ENCODED_SHIFT }.joinToString("")
+        return String(Base64.decode(base64, Base64.DEFAULT))
+    }
+
+    private suspend fun checkLink(link: String): Boolean {
+        if (!link.startsWith("https://")) return false
+
+        return runCatching {
+            client.newCall(GET(link)).await().use { it.code == 200 }
+        }.getOrDefault(false)
     }
 
     @Serializable
@@ -102,9 +99,6 @@ class LycorisExtractor(private val client: OkHttpClient) {
     @Serializable
     data class EpisodeInfo(
         val id: Int? = null,
-        val FHD: String? = null,
-        val HD: String? = null,
-        val SD: String? = null,
     )
 
     @Serializable
@@ -113,6 +107,5 @@ class LycorisExtractor(private val client: OkHttpClient) {
         val SD: String? = null,
         val FHD: String? = null,
         val Source: String? = null,
-        val SourceMKV: String? = null,
     )
 }
