@@ -10,12 +10,14 @@ import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.multisrc.dooplay.DooPlay
 import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.network.awaitSuccess
 import keiyoushi.utils.bodyString
 import keiyoushi.utils.parallelCatchingFlatMapBlocking
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.useAsJsoup
 import kotlinx.serialization.Serializable
+import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.Response
@@ -160,14 +162,14 @@ class AnimesOnlineCloud :
             val videoUrl = source.selectFirst("video > source[src]")?.attr("abs:src")
                 ?: source.selectFirst("[data-video-src]")?.attr("abs:data-video-src")
             if (videoUrl != null) {
-                listOf(Video(videoUrl, name, videoUrl, headers))
+                getDirectVideo(videoUrl, name, headers)
             } else {
                 getVideosFromUrl(source.selectFirst("iframe[src]")?.attr("abs:src").orEmpty(), name)
             }
         }.ensureNotEmpty()
     }
 
-    private fun List<Video>.ensureNotEmpty() = ifEmpty { throw Exception("Nenhum vídeo disponível neste episódio") }
+    private fun List<Video>.ensureNotEmpty() = ifEmpty { throw Exception("Nenhum servidor entregou o vídeo deste episódio") }
 
     private val bloggerExtractor by lazy { BloggerExtractor(client) }
     private val universalExtractor by lazy { UniversalExtractor(client) }
@@ -202,9 +204,7 @@ class AnimesOnlineCloud :
                     .add("Referer", "https://${url.toHttpUrl().host}/")
                     .build()
 
-                return listOf(
-                    Video(videoUrl, name, videoUrl, videoHeaders),
-                )
+                return getDirectVideo(videoUrl, name, videoHeaders)
             }
 
             else -> emptyList()
@@ -214,6 +214,13 @@ class AnimesOnlineCloud :
             return universalExtractor.videosFromUrl(url, headers, name)
         }
         return videos
+    }
+
+    /** The file hosts refuse part of the visitors. The best quality would then be picked first and never play. */
+    private suspend fun getDirectVideo(url: String, name: String, videoHeaders: Headers): List<Video> {
+        val request = GET(url, videoHeaders.newBuilder().set("Range", "bytes=0-1").build())
+        val isServed = client.newCall(request).await().use { it.isSuccessful }
+        return if (isServed) listOf(Video(url, name, url, videoHeaders)) else emptyList()
     }
 
     private suspend fun getPlayerUrl(player: Element): String {
