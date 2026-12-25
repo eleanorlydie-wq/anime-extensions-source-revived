@@ -3,6 +3,7 @@ package eu.kanade.tachiyomi.animeextension.es.animejl
 import android.util.Log
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
+import aniyomi.lib.burstcloudextractor.BurstCloudExtractor
 import aniyomi.lib.mp4uploadextractor.Mp4uploadExtractor
 import aniyomi.lib.okruextractor.OkruExtractor
 import aniyomi.lib.streamtapeextractor.StreamTapeExtractor
@@ -19,13 +20,18 @@ import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.ParsedAnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.HttpException
+import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.util.asJsoup
-import keiyoushi.utils.catchingFlatMapBlocking
 import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.parallelCatchingFlatMapBlocking
+import keiyoushi.utils.useAsJsoup
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Request
 import okhttp3.Response
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.util.concurrent.TimeUnit
 
 class Animejl :
     ParsedAnimeHttpSource(),
@@ -48,7 +54,13 @@ class Animejl :
 
         private const val PREF_SERVER_KEY = "preferred_server"
         private const val PREF_SERVER_DEFAULT = "StreamWish"
-        private val SERVER_LIST = arrayOf("StreamWish", "YourUpload", "Okru", "StreamTape", "StreamHideVid", "Voe", "Uqload", "Mp4upload")
+        private val SERVER_LIST = arrayOf("StreamWish", "YourUpload", "Okru", "StreamTape", "StreamHideVid", "Voe", "Uqload", "Mp4upload", "VidHide", "BurstCloud")
+
+        // Download pages, dead hosts and players that only work in the site's own page
+        private val UNSUPPORTED_HOSTS = listOf("mega.nz", "hqq.", "animejl.top", "byse", "videovard.sx", "//sb")
+
+        // StreamWish tries its mirrors one after the other, and they can all lead to the same dead host
+        private const val MIRRORS_TIMEOUT = 10_000L
     }
 
     override fun popularAnimeSelector(): String = "div.Container ul.ListAnimes li article"
@@ -70,14 +82,15 @@ class Animejl :
         val document = response.asJsoup()
         val episodeList = mutableListOf<SEpisode>()
 
-        val script = document.select("script:containsData(var episodes =)").firstOrNull()?.data() ?: return emptyList()
+        val script = document.select("script:containsData(var episodes =)").firstOrNull()?.data()
+            ?: throw Exception("No se encontró la lista de episodios")
 
         val episodesPattern = Regex("var episodes = (\\[.*?]);", RegexOption.DOT_MATCHES_ALL)
-        val episodesMatch = episodesPattern.find(script) ?: return emptyList()
+        val episodesMatch = episodesPattern.find(script) ?: throw Exception("No se encontró la lista de episodios")
         val episodesString = episodesMatch.groupValues[1]
 
         val animeInfoPattern = Regex("var anime_info = \\[(.*?)];")
-        val animeInfoMatch = animeInfoPattern.find(script) ?: return emptyList()
+        val animeInfoMatch = animeInfoPattern.find(script) ?: throw Exception("No se encontró la lista de episodios")
         val animeInfo = animeInfoMatch.groupValues[1].split(",").map { it.trim('"') }
 
         val animeSlug = animeInfo.getOrNull(2) ?: ""
@@ -107,36 +120,59 @@ class Animejl :
     override fun episodeFromElement(element: Element) = throw UnsupportedOperationException()
 
     /*--------------------------------Video extractors------------------------------------*/
-    private val streamTapeExtractor by lazy { StreamTapeExtractor(client) }
-    private val okruExtractor by lazy { OkruExtractor(client) }
-    private val yourUploadExtractor by lazy { YourUploadExtractor(client) }
-    private val streamWishExtractor by lazy { StreamWishExtractor(client, headers) }
+    // The list is only shown once every server has answered, so a dead host must not hold it up.
+    private val serverClient by lazy {
+        client.newBuilder().connectTimeout(5, TimeUnit.SECONDS).callTimeout(10, TimeUnit.SECONDS).build()
+    }
+
+    private val streamTapeExtractor by lazy { StreamTapeExtractor(serverClient) }
+    private val okruExtractor by lazy { OkruExtractor(serverClient) }
+    private val yourUploadExtractor by lazy { YourUploadExtractor(serverClient) }
+    private val streamWishExtractor by lazy { StreamWishExtractor(serverClient, headers) }
     private val universalExtractor by lazy { UniversalExtractor(client) }
-    private val vidHideExtractor by lazy { VidHideExtractor(client, headers) }
-    private val voeExtractor by lazy { VoeExtractor(client, headers) }
-    private val uqloadExtractor by lazy { UqloadExtractor(client) }
-    private val mp4uploadExtractor by lazy { Mp4uploadExtractor(client) }
+    private val vidHideExtractor by lazy { VidHideExtractor(serverClient, headers) }
+    private val voeExtractor by lazy { VoeExtractor(serverClient, headers) }
+    private val uqloadExtractor by lazy { UqloadExtractor(serverClient) }
+    private val mp4uploadExtractor by lazy { Mp4uploadExtractor(serverClient) }
+    private val burstCloudExtractor by lazy { BurstCloudExtractor(serverClient) }
+
+    // The page of some films and specials is not "episodio-1" but e.g. "latino".
+    // The saved address stays the same, the right page is looked up when it is opened.
+    override suspend fun getVideoList(episode: SEpisode): List<Video> = try {
+        super.getVideoList(episode)
+    } catch (e: HttpException) {
+        if (e.code != 404) throw e
+        val animeUrl = episode.url.substringBeforeLast("/")
+        val number = episode.url.substringAfterLast("episodio-")
+        val document = client.newCall(GET(baseUrl + animeUrl, headers)).awaitSuccess().useAsJsoup()
+        val episodes = document.selectFirst("script:containsData(var episodes =)")?.data()?.substringAfter("var episodes =")
+        val page = episodes?.let { Regex("""\[$number,"([^"]+)"""").find(it) }?.groupValues?.get(1) ?: throw e
+        super.getVideoList(SEpisode.create().apply { url = "$animeUrl/$page" })
+    }
 
     override fun videoListParse(response: Response): List<Video> {
         val document = response.asJsoup()
         val scriptContent = document.selectFirst("script:containsData(var video = [)")?.data()
-            ?: return emptyList()
+            ?: throw Exception("Este episodio no tiene servidores")
         val videoPattern = Regex("""video\[\d+] = '<iframe src="(.*?)"""")
         val matches = videoPattern.findAll(scriptContent)
-        return matches.toList().catchingFlatMapBlocking { match ->
+        return matches.toList().parallelCatchingFlatMapBlocking { match ->
             val url = match.groupValues[1]
             when {
+                UNSUPPORTED_HOSTS.any { it in url } -> emptyList()
                 url.contains("streamtape") -> listOfNotNull(streamTapeExtractor.videoFromUrl(url))
                 url.contains("ok.ru") -> okruExtractor.videosFromUrl(url)
                 url.contains("yourupload") -> yourUploadExtractor.videoFromUrl(url, headers)
-                url.contains("streamwish") || url.contains("playerwish") -> streamWishExtractor.videosFromUrl(url)
-                url.contains("streamhidevid") -> vidHideExtractor.videosFromUrl(url)
+                url.contains("streamwish") || url.contains("playerwish") || url.contains("hgcloud") ->
+                    withTimeoutOrNull(MIRRORS_TIMEOUT) { streamWishExtractor.videosFromUrl(url) }.orEmpty()
+                url.contains("streamhidevid") || url.contains("vidhide") || url.contains("morencius") -> vidHideExtractor.videosFromUrl(url)
                 url.contains("voe") -> voeExtractor.videosFromUrl(url)
                 url.contains("uqload") -> uqloadExtractor.videosFromUrl(url)
                 url.contains("mp4upload") -> mp4uploadExtractor.videosFromUrl(url, headers)
+                url.contains("burstcloud") -> burstCloudExtractor.videoFromUrl(url, headers)
                 else -> universalExtractor.videosFromUrl(url, headers)
             }
-        }
+        }.ifEmpty { throw Exception("Ningún servidor compatible respondió para este episodio") }
     }
 
     override fun videoListSelector() = throw UnsupportedOperationException()

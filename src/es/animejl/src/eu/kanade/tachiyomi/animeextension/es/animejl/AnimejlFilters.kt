@@ -50,7 +50,7 @@ object AnimejlFilters {
         return FilterSearchParams(
             filters.parseCheckbox<GenresFilter>(AnimeFlvFiltersData.GENRES, "genre") +
                 filters.parseCheckbox<YearsFilter>(AnimeFlvFiltersData.YEARS, "year") +
-                filters.parseCheckbox<TypesFilter>(AnimeFlvFiltersData.TYPES, "type") +
+                filters.parseCheckbox<TypesFilter>(AnimeFlvFiltersData.TYPES, "tipo") +
                 filters.parseCheckbox<StateFilter>(AnimeFlvFiltersData.STATE, "estado") +
                 filters.asQueryPart<SortFilter>("order"),
         )
