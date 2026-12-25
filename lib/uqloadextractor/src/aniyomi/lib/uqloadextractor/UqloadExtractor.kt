@@ -9,18 +9,27 @@ import keiyoushi.utils.useAsJsoup
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
 
-class UqloadExtractor(private val client: OkHttpClient) {
+class UqloadExtractor(client: OkHttpClient) {
+
+    private val client = client.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .build()
 
     companion object {
         const val BASE_URL = "https://uqload.vc/"
 
         private val hostRegex by lazy { Regex("""https?://(?:www\.)?[^/]+/""") }
+        private val clickPageRegex by lazy { Regex("""/e/(\w+)(?:\.html)?""") }
         private val sourceRegex by lazy { Regex("""sources:\s*\[\s*(?:\{\s*file:\s*)?"(http[^"]+)"""") }
     }
 
     suspend fun videosFromUrl(url: String, prefix: String = ""): List<Video> {
-        val fixedUrl = if (url.startsWith(BASE_URL, true)) url else url.replace(hostRegex, BASE_URL)
+        // The /e/ address only shows a play button, the player itself is on the /embed- page.
+        val fixedUrl = (if (url.startsWith(BASE_URL, true)) url else url.replace(hostRegex, BASE_URL))
+            .replace(clickPageRegex, "/embed-$1.html")
         val doc = client.newCall(GET(fixedUrl)).awaitSuccess().useAsJsoup()
         // The jwplayer setup moved into an eval-packed script; older pages have it in the clear.
         val script = doc.selectFirst("script:containsData(sources:)")?.data()
