@@ -382,8 +382,10 @@ class Kool :
         for (item in array) {
             try {
                 when {
-                    item.jsonObject["url"]!!.jsonPrimitive.content.contains("https://voe") ||
-                        (item.jsonObject["url"]!!.jsonPrimitive.content.contains("scatch176duplicities") && hosterSelection?.contains("voe") == true) -> {
+                    (
+                        item.jsonObject["url"]!!.jsonPrimitive.content.contains("https://voe") ||
+                            item.jsonObject["url"]!!.jsonPrimitive.content.contains("scatch176duplicities")
+                        ) && hosterSelection?.contains("voe") == true -> {
                         val videoUrl = item.jsonObject["url"]!!.jsonPrimitive.content
                         videoList.addAll(VoeExtractor(client, headers).videosFromUrl(videoUrl))
                     }
