@@ -6,8 +6,14 @@ import eu.kanade.tachiyomi.network.GET
 import okhttp3.Headers
 import okhttp3.OkHttpClient
 import java.net.URI
+import java.util.concurrent.TimeUnit
 
-class DoodExtractor(private val client: OkHttpClient) {
+class DoodExtractor(client: OkHttpClient) {
+
+    private val client = client.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .build()
 
     fun videoFromUrl(
         url: String,
