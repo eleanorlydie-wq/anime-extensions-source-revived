@@ -1,65 +1,70 @@
 package eu.kanade.tachiyomi.animeextension.en.kayoanime
 
-import android.util.Base64
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.network.POST
+import eu.kanade.tachiyomi.network.awaitSuccess
+import keiyoushi.utils.parallelFlatMap
+import keiyoushi.utils.toJsonRequestBody
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
-import okhttp3.RequestBody.Companion.toRequestBody
 import uy.kohesive.injekt.injectLazy
-import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
 
-class DriveIndexExtractor(private val client: OkHttpClient, private val headers: Headers) {
+class DriveIndexExtractor(client: OkHttpClient, private val headers: Headers) {
+
+    // An index that lost its access to Drive only says so after 10 to 20 seconds
+    private val client = client.newBuilder().callTimeout(6, TimeUnit.SECONDS).build()
 
     private val json: Json by injectLazy()
 
-    fun getEpisodesFromIndex(
+    suspend fun getEpisodesFromIndex(
         indexUrl: String,
         path: String,
         trimName: Boolean,
     ): List<SEpisode> {
-        val episodeList = mutableListOf<SEpisode>()
-
         val basePathCounter = indexUrl.toHttpUrl().pathSegments.size
 
-        var counter = 1
-
-        fun traverseDirectory(url: String) {
+        suspend fun traverseDirectory(url: String, depth: Int): List<SEpisode> {
+            val files = mutableListOf<ResponseData.DataObject.FileObject>()
             var newToken: String? = ""
             var newPageIndex = 0
 
             while (newToken != null) {
                 val popHeaders = headers.newBuilder()
                     .add("Accept", "*/*")
-                    .add("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-                    .add("Host", url.toHttpUrl().host)
                     .add("Origin", "https://${url.toHttpUrl().host}")
-                    .add("Referer", URLEncoder.encode(url, "UTF-8"))
-                    .add("X-Requested-With", "XMLHttpRequest")
+                    .add("Referer", url.toHttpUrl().toString())
                     .build()
 
-                val popBody = "password=&page_token=$newToken&page_index=$newPageIndex".toRequestBody("application/x-www-form-urlencoded".toMediaType())
+                val popBody = buildJsonObject {
+                    put("id", "")
+                    put("type", "folder")
+                    put("password", "")
+                    put("page_token", newToken)
+                    put("page_index", newPageIndex)
+                }.toJsonRequestBody()
 
-                val response = client.newCall(
-                    POST(url, body = popBody, headers = popHeaders),
-                ).execute()
-                if (!response.isSuccessful) {
-                    response.close()
-                    throw Exception("HTTP error ${response.code}")
-                }
-                val parsedBody = response.body.string().decrypt()
+                val parsedBody = client.newCall(POST(url, body = popBody, headers = popHeaders)).awaitSuccess()
+                    .use { it.body.string() }
                 val parsed = json.decodeFromString<ResponseData>(parsedBody)
 
-                parsed.data.files.forEach { item ->
-                    if (item.mimeType.endsWith("folder")) {
-                        val newUrl = joinUrl(url, item.name).addSuffix("/")
-                        traverseDirectory(newUrl)
-                    }
-                    if (item.mimeType.startsWith("video/")) {
+                files.addAll(parsed.data.files)
+
+                newToken = parsed.nextPageToken
+                newPageIndex += 1
+            }
+
+            return files.parallelFlatMap { item ->
+                when {
+                    item.mimeType.endsWith("folder") && depth < MAX_DEPTH ->
+                        traverseDirectory(joinUrl(url, item.name).addSuffix("/"), depth + 1)
+
+                    item.mimeType.startsWith("video/") -> {
                         val epUrl = joinUrl(url, item.name)
                         val paths = epUrl.toHttpUrl().pathSegments
 
@@ -82,27 +87,22 @@ class DriveIndexExtractor(private val client: OkHttpClient, private val headers:
                         }
                         val size = item.size?.toLongOrNull()?.let { formatFileSize(it) }
 
-                        episodeList.add(
+                        listOf(
                             SEpisode.create().apply {
                                 name = if (trimName) item.name.trimInfo() else item.name
                                 this.url = epUrl
                                 scanlator = "${if (size == null) "" else "$size"} • $seasonInfo$extraInfo"
                                 date_upload = -1L
-                                episode_number = counter.toFloat()
                             },
                         )
-                        counter++
                     }
-                }
 
-                newToken = parsed.nextPageToken
-                newPageIndex += 1
+                    else -> emptyList()
+                }
             }
         }
 
-        traverseDirectory(indexUrl)
-
-        return episodeList
+        return traverseDirectory(indexUrl, 0).onEachIndexed { index, episode -> episode.episode_number = index + 1F }
     }
 
     @Serializable
@@ -144,8 +144,6 @@ class DriveIndexExtractor(private val client: OkHttpClient, private val headers:
         this.plus(suffix)
     }
 
-    private fun String.decrypt(): String = Base64.decode(this.reversed().substring(24, this.length - 20), Base64.DEFAULT).toString(Charsets.UTF_8)
-
     private fun joinUrl(path1: String, path2: String): String = path1.removeSuffix("/") + "/" + path2.removePrefix("/")
 
     private fun formatFileSize(bytes: Long): String = when {
@@ -155,5 +153,9 @@ class DriveIndexExtractor(private val client: OkHttpClient, private val headers:
         bytes > 1 -> "$bytes bytes"
         bytes == 1L -> "$bytes byte"
         else -> ""
+    }
+
+    companion object {
+        private const val MAX_DEPTH = 3
     }
 }

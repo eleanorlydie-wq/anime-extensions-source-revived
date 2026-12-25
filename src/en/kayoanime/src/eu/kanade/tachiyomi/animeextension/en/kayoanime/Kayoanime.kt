@@ -349,15 +349,14 @@ class Kayoanime :
                 return folderEpisodes
             }
 
-            val keyScript = driveDocument.select("script").first { script ->
-                KEY_REGEX.find(script.data()) != null
-            }.data()
+            // A folder the account may not open has a page without the key
+            val keyScript = driveDocument.select("script").map { it.data() }.firstOrNull { KEY_REGEX.containsMatchIn(it) }
+            if (keyScript == null) {
+                problems.add(PRIVATE_FOLDER)
+                return folderEpisodes
+            }
             val key = KEY_REGEX.find(keyScript)?.groupValues?.get(1) ?: ""
-
-            val versionScript = driveDocument.select("script").first { script ->
-                KEY_REGEX.find(script.data()) != null
-            }.data()
-            val driveVersion = VERSION_REGEX.find(versionScript)?.groupValues?.get(1) ?: ""
+            val driveVersion = VERSION_REGEX.find(keyScript)?.groupValues?.get(1) ?: ""
 
             var pageToken: String? = ""
             while (pageToken != null) {
@@ -414,34 +413,32 @@ class Kayoanime :
         val indexExtractor = DriveIndexExtractor(client, headers)
         document.select("div.toggle:has(> div.toggle-content > a[href*=tinyurl.com])").flatMap { season ->
             season.select("a[href*=tinyurl.com]").map { season to it }
-        }.distinctBy { (_, it) -> it.attr("href") }.forEach { (season, it) ->
-            val redirected = noRedirectClient.newCall(GET(it.attr("href"))).execute().also(Response::close)
-            redirected.headers["location"]?.let { location ->
-                val host = location.toHttpUrl().host
-                if (host.contains("workers.dev")) {
-                    // An index that is down must not hide the episodes of the other folders
-                    try {
-                        episodeList.addAll(
-                            indexExtractor.getEpisodesFromIndex(
-                                location,
-                                getVideoPathsFromElement(season) + " " + it.text(),
-                                preferences.trimEpisodeName,
-                            ),
-                        )
-                    } catch (e: Exception) {
-                        problems.add("The file index of the site does not work: ${e.message}")
-                    }
-                }
+        }.distinctBy { (_, it) -> it.attr("href") }.parallelFlatMapBlocking { (season, it) ->
+            val path = getVideoPathsFromElement(season) + " " + it.text()
+            // An index that is down must not hide the episodes of the other folders
+            try {
+                val location = noRedirectClient.newCall(GET(it.attr("href"))).execute().use { it.header("location") }
+                val host = location?.toHttpUrl()?.host.orEmpty()
+                when {
+                    location == null -> emptyList()
 
-                if (host.contains("slogoanime")) {
-                    val document = client.newCall(GET(location)).execute().asJsoup()
-                    document.select("a[href*=drive.google.com]").distinctBy { it.text() }.forEach {
-                        val url = it.attr("href").substringBeforeLast("?usp=shar")
-                        episodeList.addAll(traverseFolder(url, getVideoPathsFromElement(season) + " " + it.text()))
+                    host.contains("workers.dev") -> indexExtractor.getEpisodesFromIndex(location, path, preferences.trimEpisodeName)
+
+                    host.contains("slogoanime") -> {
+                        val document = client.newCall(GET(location)).execute().asJsoup()
+                        document.select("a[href*=drive.google.com]").distinctBy { it.text() }.flatMap {
+                            val url = it.attr("href").substringBeforeLast("?usp=shar")
+                            traverseFolder(url, getVideoPathsFromElement(season) + " " + it.text())
+                        }
                     }
+
+                    else -> emptyList()
                 }
+            } catch (e: Exception) {
+                problems.add("The file index of the site does not work: ${e.message}")
+                emptyList()
             }
-        }
+        }.also(episodeList::addAll)
 
         if (episodeList.isEmpty()) {
             throw Exception(problems.joinToString(". ").ifEmpty { "The site has no download link for this entry at the moment" })
