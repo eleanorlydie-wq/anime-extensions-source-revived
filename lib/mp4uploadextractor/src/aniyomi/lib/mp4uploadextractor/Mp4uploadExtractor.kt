@@ -6,15 +6,36 @@ import eu.kanade.tachiyomi.util.asJsoup
 import keiyoushi.lib.jsunpacker.JsUnpacker
 import okhttp3.Headers
 import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
 
-class Mp4uploadExtractor(private val client: OkHttpClient) {
+class Mp4uploadExtractor(client: OkHttpClient) {
+
+    private val client = client.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .build()
+
+    /**
+     * Names the video "[prefix]Mp4Upload - 720p[suffix]", without the host when [prefix] already has it
+     * and without the resolution when the page doesn't tell it.
+     */
     fun videosFromUrl(url: String, headers: Headers, prefix: String = "", suffix: String = ""): List<Video> {
+        // The CDN refuses the referer of another site
         val newHeaders = headers.newBuilder()
             .set("referer", REFERER)
             .build()
 
-        val doc = client.newCall(GET(url, newHeaders)).execute().asJsoup()
+        // Saves the redirect to www
+        val doc = client.newCall(GET(url.replace("//mp4upload.com/", "//www.mp4upload.com/"), newHeaders)).execute().asJsoup()
 
+        val name = if (prefix.contains(HOST_NAME, true)) prefix.trimEnd(' ', '-') else "$prefix$HOST_NAME"
+
+        doc.selectFirst("video[src], video source[src]")?.absUrl("src")?.takeIf(String::isNotEmpty)?.let { videoUrl ->
+            val resolution = TITLE_REGEX.find(doc.title())?.let { " - ${it.value}" }.orEmpty()
+            return listOf(Video(videoUrl, "$name$resolution$suffix", videoUrl, newHeaders))
+        }
+
+        // Older pages set the source in a script, a removed video has neither
         val script = doc.selectFirst("script:containsData(eval):containsData(p,a,c,k,e,d)")?.data()
             ?.let(JsUnpacker::unpackAndCombine)
             ?: doc.selectFirst("script:containsData(player.src)")?.data()
@@ -24,13 +45,14 @@ class Mp4uploadExtractor(private val client: OkHttpClient) {
             .substringAfter("src:").substringAfter('"').substringBefore('"')
 
         val resolution = QUALITY_REGEX.find(script)?.groupValues?.let { "${it[1]}p" } ?: "Unknown resolution"
-        val quality = "${prefix}Mp4Upload - $resolution$suffix"
 
-        return listOf(Video(videoUrl, quality, videoUrl, newHeaders))
+        return listOf(Video(videoUrl, "$name - $resolution$suffix", videoUrl, newHeaders))
     }
 
     companion object {
         private val QUALITY_REGEX by lazy { """\WHEIGHT=(\d+)""".toRegex() }
-        private const val REFERER = "https://mp4upload.com/"
+        private val TITLE_REGEX by lazy { """\d{3,4}p""".toRegex() }
+        private const val HOST_NAME = "Mp4Upload"
+        private const val REFERER = "https://www.mp4upload.com/"
     }
 }
