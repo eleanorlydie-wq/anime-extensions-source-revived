@@ -2,9 +2,14 @@ package eu.kanade.tachiyomi.animeextension.es.veranimes
 
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
+import aniyomi.lib.doodextractor.DoodExtractor
+import aniyomi.lib.luluextractor.LuluExtractor
+import aniyomi.lib.mixdropextractor.MixDropExtractor
+import aniyomi.lib.mp4uploadextractor.Mp4uploadExtractor
 import aniyomi.lib.okruextractor.OkruExtractor
 import aniyomi.lib.streamwishextractor.StreamWishExtractor
 import aniyomi.lib.universalextractor.UniversalExtractor
+import aniyomi.lib.uqloadextractor.UqloadExtractor
 import aniyomi.lib.vidguardextractor.VidGuardExtractor
 import aniyomi.lib.vidhideextractor.VidHideExtractor
 import aniyomi.lib.voeextractor.VoeExtractor
@@ -18,14 +23,15 @@ import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.util.asJsoup
-import keiyoushi.utils.catchingFlatMapBlocking
 import keiyoushi.utils.decodeHexToString
 import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.parallelCatchingFlatMapBlocking
 import keiyoushi.utils.parseAs
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import java.util.concurrent.TimeUnit
 
 class VerAnimes :
     AnimeHttpSource(),
@@ -56,6 +62,10 @@ class VerAnimes :
             "FileLions",
             "StreamHideVid",
             "VidGuard",
+            "Mp4Upload",
+            "MixDrop",
+            "Uqload",
+            "Doodstream",
         )
     }
 
@@ -115,7 +125,8 @@ class VerAnimes :
 
     override fun episodeListParse(response: Response): List<SEpisode> {
         val document = response.asJsoup()
-        val scriptEps = document.selectFirst("script:containsData(var eps =)")?.data() ?: return emptyList()
+        val scriptEps = document.selectFirst("script:containsData(var eps =)")?.data()
+            ?: throw Exception("No se encontró la lista de episodios")
         val slug = document.select("*[data-sl]").attr("data-sl")
         return scriptEps.substringAfter("var eps = ").substringBefore(";").trim().parseAs<List<String>>().map {
             SEpisode.create().apply {
@@ -133,7 +144,7 @@ class VerAnimes :
         val mediaType = "application/x-www-form-urlencoded; charset=UTF-8".toMediaType()
         val body = "acc=opt&i=$opt".toRequestBody(mediaType)
         val request = Request.Builder()
-            .url("https://wwv.veranimes.net/process")
+            .url("$baseUrl/process")
             .post(body)
             .addHeader("content-type", "application/x-www-form-urlencoded; charset=UTF-8")
             .addHeader("referer", document.location())
@@ -142,27 +153,44 @@ class VerAnimes :
 
         val serversDocument = client.newCall(request).execute().asJsoup()
 
-        return serversDocument.select("li").catchingFlatMapBlocking {
+        return serversDocument.select("li").parallelCatchingFlatMapBlocking {
             val link = it.attr("encrypt").decodeHexToString()
             serverVideoResolver(link)
-        }
+        }.ifEmpty { throw Exception("Ningún servidor compatible respondió para este episodio") }
     }
 
     /*--------------------------------Video extractors------------------------------------*/
-    private val okruExtractor by lazy { OkruExtractor(client) }
-    private val streamWishExtractor by lazy { StreamWishExtractor(client, headers) }
-    private val vidHideExtractor by lazy { VidHideExtractor(client, headers) }
-    private val voeExtractor by lazy { VoeExtractor(client, headers) }
-    private val yourUploadExtractor by lazy { YourUploadExtractor(client) }
-    private val vidGuardExtractor by lazy { VidGuardExtractor(client) }
+    // The list is only shown once every server has answered, so a dead host must not hold it up.
+    private val serverClient by lazy {
+        client.newBuilder().connectTimeout(5, TimeUnit.SECONDS).callTimeout(10, TimeUnit.SECONDS).build()
+    }
+
+    private val okruExtractor by lazy { OkruExtractor(serverClient) }
+    private val streamWishExtractor by lazy { StreamWishExtractor(serverClient, headers) }
+    private val vidHideExtractor by lazy { VidHideExtractor(serverClient, headers) }
+    private val voeExtractor by lazy { VoeExtractor(serverClient, headers) }
+    private val yourUploadExtractor by lazy { YourUploadExtractor(serverClient) }
+    private val vidGuardExtractor by lazy { VidGuardExtractor(serverClient) }
+    private val mp4uploadExtractor by lazy { Mp4uploadExtractor(serverClient) }
+    private val mixDropExtractor by lazy { MixDropExtractor(serverClient) }
+    private val uqloadExtractor by lazy { UqloadExtractor(serverClient) }
+    private val doodExtractor by lazy { DoodExtractor(serverClient) }
+    private val luluExtractor by lazy { LuluExtractor(serverClient, headers) }
     private val universalExtractor by lazy { UniversalExtractor(client) }
 
     private suspend fun serverVideoResolver(url: String): List<Video> = when {
+        // This player sits behind a verification step, so opening it only costs time
+        arrayOf("byse", "dooodster", "playmogo").any(url) -> emptyList()
         arrayOf("ok.ru", "okru").any(url) -> okruExtractor.videosFromUrl(url)
         arrayOf("filelions", "lion", "fviplions").any(url) -> streamWishExtractor.videosFromUrl(url, videoNameGen = { "FileLions:$it" })
         arrayOf("wishembed", "streamwish", "strwish", "wish").any(url) -> streamWishExtractor.videosFromUrl(url, videoNameGen = { "StreamWish:$it" })
         arrayOf("vidhide", "streamhide", "guccihide", "streamvid").any(url) -> vidHideExtractor.videosFromUrl(url)
         arrayOf("voe").any(url) -> voeExtractor.videosFromUrl(url)
+        arrayOf("mp4upload").any(url) -> mp4uploadExtractor.videosFromUrl(url, headers)
+        arrayOf("mixdrop", "mxdrop", "m1xdrop").any(url) -> mixDropExtractor.videosFromUrl(url)
+        arrayOf("uqload").any(url) -> uqloadExtractor.videosFromUrl(url)
+        arrayOf("dood", "doood", "ds2play").any(url) -> doodExtractor.videosFromUrl(url)
+        arrayOf("luluvdo", "lulustream").any(url) -> luluExtractor.videosFromUrl(url, "")
         arrayOf("yourupload", "upload").any(url) -> yourUploadExtractor.videoFromUrl(url, headers = headers)
         arrayOf("vembed", "guard", "listeamed", "bembed", "vgfplay").any(url) -> vidGuardExtractor.videosFromUrl(url)
         else -> universalExtractor.videosFromUrl(url, headers)

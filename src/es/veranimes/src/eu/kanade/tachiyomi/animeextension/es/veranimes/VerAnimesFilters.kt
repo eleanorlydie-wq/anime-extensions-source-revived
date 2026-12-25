@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.animeextension.es.veranimes
 
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
+import java.util.Calendar
 
 object VerAnimesFilters {
     open class QueryPartFilter(displayName: String, val vals: Array<Pair<String, String>>) :
@@ -76,7 +77,7 @@ object VerAnimesFilters {
 
     private object VerAnimesFiltersData {
 
-        val YEARS = (1967..2024).map { Pair("$it", "$it") }.reversed().toTypedArray()
+        val YEARS = (1967..Calendar.getInstance().get(Calendar.YEAR)).map { Pair("$it", "$it") }.reversed().toTypedArray()
 
         val TYPES = arrayOf(
             Pair("Tv", "tv"),
