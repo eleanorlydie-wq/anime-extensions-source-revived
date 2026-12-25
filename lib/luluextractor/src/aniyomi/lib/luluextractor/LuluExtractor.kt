@@ -7,13 +7,19 @@ import keiyoushi.utils.bodyString
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
 
-class LuluExtractor(private val client: OkHttpClient, headers: Headers) {
+class LuluExtractor(client: OkHttpClient, headers: Headers) {
+
+    private val client = client.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .build()
 
     private val headers = headers.newBuilder()
-        .add("Referer", "https://luluvdo.com/")
-        .add("Origin", "https://luluvdo.com")
+        .set("Referer", "$BASE_URL/")
+        .set("Origin", BASE_URL)
         .build()
 
     // Credit: https://github.com/skoruppa/docchi-stremio-addon/blob/main/app/players/lulustream.py
@@ -21,7 +27,7 @@ class LuluExtractor(private val client: OkHttpClient, headers: Headers) {
         val videos = mutableListOf<Video>()
 
         try {
-            val html = client.newCall(GET(url, headers)).execute().bodyString()
+            val html = getEmbedPage(url)
             val m3u8Url = extractM3u8Url(html) ?: return emptyList()
             val fixedUrl = fixM3u8Link(m3u8Url)
             val quality = getResolution(fixedUrl)
@@ -32,6 +38,20 @@ class LuluExtractor(private val client: OkHttpClient, headers: Headers) {
         }
 
         return videos
+    }
+
+    // The ids outlive the host names: luluvdo.com and others no longer exist, and lulustream.com
+    // redirects to whichever name is current.
+    private fun getEmbedPage(url: String): String {
+        val id = ID_REGEX.find(url)?.groupValues?.get(1)
+            ?: url.toHttpUrl().pathSegments.last(String::isNotEmpty)
+
+        return runCatching { readPage("$BASE_URL/e/$id") }.getOrElse { readPage("$REDIRECT_URL/e/$id") }
+    }
+
+    private fun readPage(url: String): String = client.newCall(GET(url, headers)).execute().use { response ->
+        check(response.isSuccessful) { "HTTP ${response.code}" }
+        response.body.string()
     }
 
     private fun extractM3u8Url(html: String): String? {
@@ -103,5 +123,13 @@ class LuluExtractor(private val client: OkHttpClient, headers: Headers) {
             ?: "Unknown"
     } catch (_: Exception) {
         "Unknown"
+    }
+
+    companion object {
+        private const val BASE_URL = "https://luplaylu.com"
+        private const val REDIRECT_URL = "https://lulustream.com"
+
+        // /e/<id>, /d/<id>/<title> and /embed-<id>.html
+        private val ID_REGEX by lazy { Regex("""/(?:[a-z]/|embed-)(\w+)""") }
     }
 }
