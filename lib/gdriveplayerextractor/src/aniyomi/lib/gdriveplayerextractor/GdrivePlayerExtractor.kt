@@ -1,65 +1,76 @@
 package aniyomi.lib.gdriveplayerextractor
 
+import android.util.Base64
+import aniyomi.lib.googledriveextractor.GoogleDriveExtractor
 import eu.kanade.tachiyomi.animesource.model.Track
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
-import keiyoushi.lib.cryptoaes.CryptoAES.decryptWithSalt
-import keiyoushi.lib.unpacker.Unpacker
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Headers
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
-import org.jsoup.Jsoup
+import java.util.concurrent.TimeUnit
+import kotlin.experimental.xor
 
-class GdrivePlayerExtractor(private val client: OkHttpClient) {
+class GdrivePlayerExtractor(client: OkHttpClient) {
 
+    // A silent host must not hold up the video list for longer than this
+    private val client = client.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .build()
+
+    /**
+     * Returns the original Google Drive file and the player's HLS stream, which is small and only there
+     * for files that the player has converted.
+     *
+     * The player's own MP4 links, which it uses for files that are not converted yet, are left out: they answer 404.
+     */
     fun videosFromUrl(url: String, name: String, headers: Headers): List<Video> {
-        val newUrl = url.replace(".us", ".to").replace(".me", ".to")
-        val body = client.newCall(GET(newUrl, headers = headers)).execute()
-            .body.string()
+        val playerUrl = url.toHttpUrl().withMainDomain()
+        val body = client.newCall(GET(playerUrl, headers)).execute().use { response ->
+            if (!response.isSuccessful) return emptyList()
+            response.body.string()
+        }
+        val config = decodeConfig(body) ?: return emptyList()
 
-        val subtitleList = Jsoup.parse(body).selectFirst("div:contains(\\.srt)")
-            ?.let { element ->
-                val subUrl = "https://gdriveplayer.to/?subtitle=" + element.text()
-                listOf(Track(subUrl, "Subtitles"))
-            } ?: emptyList()
+        val title = "$PLAYER_NAME - $name"
+        val subtitles = config["SUB"]?.let(playerUrl::resolve)
+            ?.let { listOf(Track(it.toString(), "Subtitles")) }
+            .orEmpty()
 
-        val eval = Unpacker.unpack(body).replace("\\", "")
-        val json = Json.decodeFromString<JsonObject>(REGEX_DATAJSON.getFirst(eval))
-        val sojson = REGEX_SOJSON.getFirst(eval)
-            .split(Regex("\\D+"))
-            .joinToString("") {
-                Char(it.toInt()).toString()
-            }
-        val password = REGEX_PASSWORD.getFirst(sojson)
-        val decrypted = decryptAES(password, json) ?: return emptyList()
+        val driveVideos = config["SWARM"]?.let { driveId ->
+            // The HLS stream is still playable when Google Drive fails
+            runCatching { GoogleDriveExtractor(client, headers).videosFromUrl(driveId, title) }.getOrNull()
+        }.orEmpty().map { Video(it.url, it.quality, it.videoUrl, it.headers, subtitles) }
 
-        val secondEval = Unpacker.unpack(decrypted).replace("\\", "")
-        return REGEX_VIDEOURL.findAll(secondEval)
-            .distinctBy { it.groupValues[2] } // remove duplicates by quality
-            .map {
-                val qualityStr = it.groupValues[2]
-                val quality = "$PLAYER_NAME ${qualityStr}p - $name"
-                val videoUrl = "https:" + it.groupValues[1] + "&res=$qualityStr"
-                Video(videoUrl, quality, videoUrl, subtitleTracks = subtitleList)
-            }.toList()
+        val hlsVideo = config["HLS"]?.let(playerUrl::resolve)?.toString()
+            ?.let { Video(it, "$title (HLS)", it, subtitleTracks = subtitles) }
+
+        return driveVideos + listOfNotNull(hlsVideo)
     }
 
-    private fun decryptAES(password: String, json: JsonObject): String? {
-        val salt = json["s"]!!.jsonPrimitive.content
-        val ciphertext = json["ct"]!!.jsonPrimitive.content
-        return decryptWithSalt(ciphertext, salt, password)
+    // Only the host may change, the query can hold links to the other domains
+    private fun HttpUrl.withMainDomain(): HttpUrl = newBuilder()
+        .host(host.replace(REGEX_OTHER_DOMAIN, "gdriveplayer.to"))
+        .build()
+
+    /** The page's script is base64 text, XORed with the key next to it. Variables that are not set are left out. */
+    private fun decodeConfig(body: String): Map<String, String>? {
+        val (key, data) = REGEX_CONFIG.find(body)?.destructured ?: return null
+        val keyBytes = key.toByteArray()
+        val bytes = Base64.decode(data.unescapeSlashes(), Base64.DEFAULT)
+        val script = ByteArray(bytes.size) { bytes[it] xor keyBytes[it % keyBytes.size] }.decodeToString()
+        return REGEX_VARIABLE.findAll(script).associate { it.groupValues[1] to it.groupValues[2].unescapeSlashes() }
     }
 
-    private fun Regex.getFirst(item: String): String = find(item)?.groups?.elementAt(1)?.value!!
+    private fun String.unescapeSlashes() = replace("\\/", "/")
 
     companion object {
         private const val PLAYER_NAME = "GDRIVE"
 
-        private val REGEX_DATAJSON = Regex("data=\"(\\S+?)\";")
-        private val REGEX_PASSWORD = Regex("var pass = \"(\\S+?)\"")
-        private val REGEX_SOJSON = Regex("null,['|\"](\\w+)['|\"]")
-        private val REGEX_VIDEOURL = Regex("file\":\"(\\S+?)\".*?res=(\\d+)")
+        private val REGEX_OTHER_DOMAIN by lazy { """gdriveplayer\.(?:us|me)$""".toRegex() }
+        private val REGEX_CONFIG by lazy { """="([^"]+)",\w+=atob\("([^"]+)"\)""".toRegex() }
+        private val REGEX_VARIABLE by lazy { """\b(HLS|SUB|SWARM)="([^"]+)"""".toRegex() }
     }
 }
