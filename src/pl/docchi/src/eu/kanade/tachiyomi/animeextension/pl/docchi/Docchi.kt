@@ -25,12 +25,13 @@ import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parallelCatchingFlatMapBlocking
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.tryParse
-import keiyoushi.utils.useAsJsoup
 import kotlinx.serialization.Serializable
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.Response
 import java.text.SimpleDateFormat
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 class Docchi :
     AnimeHttpSource(),
@@ -74,9 +75,14 @@ class Docchi :
 
     // =============================== Search ===============================
 
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request = GET("$baseApiUrl/v1/series/related/$query")
+    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request = if (query.isBlank()) {
+        popularAnimeRequest(page)
+    } else {
+        GET("$baseApiUrl/v1/series/related".toHttpUrl().newBuilder().addPathSegment(query).build())
+    }
 
     override fun searchAnimeParse(response: Response): AnimesPage {
+        if (response.request.url.encodedPath.endsWith("/series/list")) return popularAnimeParse(response)
         val animeArray = response.parseAs<List<ApiSearch>>()
         val entries = animeArray.map { animeDetail ->
             SAnime.create().apply {
@@ -105,23 +111,19 @@ class Docchi :
 
     // =========================== Anime Details ============================
 
-    // animeDetailsRequest not recomended because i want WebView from site not from api.
-    // override fun animeDetailsRequest(anime: SAnime): Request = GET("$baseApiUrl/v1/series/find/${anime.url.substringAfterLast("/")}")
+    // WebView has to open the site, not the api.
+    override fun getAnimeUrl(anime: SAnime): String = baseUrl + anime.url
+
+    override fun animeDetailsRequest(anime: SAnime): Request = GET("$baseApiUrl/v1/series/find/${anime.url.substringAfterLast("/")}")
 
     override fun animeDetailsParse(response: Response): SAnime {
-        val location = response.useAsJsoup().location().substringAfterLast("/")
-        val animeDetail = client.newCall(
-            GET("$baseApiUrl/v1/series/find/$location"),
-        ).execute()
-            .parseAs<ApiDetail>()
-        val myanimeListDetail = myanimelistApi(animeDetail.mal_id)
+        val animeDetail = response.parseAs<ApiDetail>()
 
         return SAnime.create().apply {
             title = animeDetail.title
             description = animeDetail.description
-            author = myanimeListDetail.data.studios.first().name
-            status = parseStatus(myanimeListDetail.data.status)
             genre = animeDetail.genres.joinToString(", ")
+            thumbnail_url = animeDetail.cover
         }
     }
 
@@ -133,17 +135,22 @@ class Docchi :
         }/${episode.episode_number}",
     )
 
-    private val vkExtractor by lazy { VkExtractor(client, headers) }
-    private val cdaExtractor by lazy { CdaExtractor(client) }
-    private val mp4uploadExtractor by lazy { Mp4uploadExtractor(client) }
-    private val dailymotionExtractor by lazy { DailymotionExtractor(client, headers) }
-    private val sibnetExtractor by lazy { SibnetExtractor(client) }
-    private val doodExtractor by lazy { DoodExtractor(client) }
-    private val lycorisExtractor by lazy { LycorisExtractor(client) }
-    private val luluExtractor by lazy { LuluExtractor(client, headers) }
-    private val googledriveExtractor by lazy { GoogleDriveExtractor(client, headers) }
-    private val streamupExtractor by lazy { StreamupExtractor(client) }
-    private val filemoonExtractor by lazy { FilemoonExtractor(client) }
+    // The list is only shown once every server has answered, so a dead host must not hold it up.
+    private val serverClient by lazy {
+        client.newBuilder().connectTimeout(5, TimeUnit.SECONDS).callTimeout(10, TimeUnit.SECONDS).build()
+    }
+
+    private val vkExtractor by lazy { VkExtractor(serverClient, headers) }
+    private val cdaExtractor by lazy { CdaExtractor(serverClient) }
+    private val mp4uploadExtractor by lazy { Mp4uploadExtractor(serverClient) }
+    private val dailymotionExtractor by lazy { DailymotionExtractor(serverClient, headers) }
+    private val sibnetExtractor by lazy { SibnetExtractor(serverClient) }
+    private val doodExtractor by lazy { DoodExtractor(serverClient) }
+    private val lycorisExtractor by lazy { LycorisExtractor(serverClient) }
+    private val luluExtractor by lazy { LuluExtractor(serverClient, headers) }
+    private val googledriveExtractor by lazy { GoogleDriveExtractor(serverClient, headers) }
+    private val streamupExtractor by lazy { StreamupExtractor(serverClient) }
+    private val filemoonExtractor by lazy { FilemoonExtractor(serverClient) }
 
     override fun videoListParse(response: Response): List<Video> {
         val videolist = response.parseAs<List<VideoList>>()
@@ -186,7 +193,7 @@ class Docchi :
                 }
 
                 serverUrl.contains("vk.com") -> {
-                    vkExtractor.videosFromUrl(serverUrl, prefix)
+                    vkExtractor.videosFromUrl(serverUrl, "${prefix}vk.com - ")
                 }
 
                 serverUrl.contains("mp4upload") -> {
@@ -229,7 +236,7 @@ class Docchi :
 
                 else -> emptyList()
             }
-        }
+        }.ifEmpty { throw Exception("Żaden obsługiwany serwer nie odpowiedział dla tego odcinka") }
     }
 
     // ============================= Utilities ==============================
@@ -245,20 +252,7 @@ class Docchi :
         )
     }
 
-    private fun myanimelistApi(id: Int): MyAnimeListResponse {
-        val response = client.newCall(
-            GET("https://api.jikan.moe/v4/anime/$id"),
-        ).execute()
-        return response.parseAs<MyAnimeListResponse>()
-    }
-
     private val dateFormat by lazy { SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.getDefault()) }
-
-    private fun parseStatus(statusString: String): Int = when {
-        statusString.lowercase().contains("currently airing") -> SAnime.ONGOING
-        statusString.lowercase().contains("finished airing") -> SAnime.COMPLETED
-        else -> SAnime.UNKNOWN
-    }
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         val videoQualityPref = ListPreference(screen.context).apply {
@@ -281,23 +275,6 @@ class Docchi :
         screen.addPreference(videoQualityPref)
         screen.addPreference(videoServerPref)
     }
-
-    @Serializable
-    data class MyAnimeListResponse(
-        val data: MyAnimeListApi,
-    )
-
-    @Serializable
-    data class MyAnimeListApi(
-        val mal_id: Int,
-        val status: String,
-        val studios: List<StudiosMAL>,
-    )
-
-    @Serializable
-    data class StudiosMAL(
-        val name: String,
-    )
 
     @Serializable
     data class ApiList(
