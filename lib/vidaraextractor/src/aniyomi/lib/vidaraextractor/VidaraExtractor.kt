@@ -11,15 +11,21 @@ import kotlinx.serialization.Serializable
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
 
 /**
  * Extractor for Vidara embeds (`/e/<filecode>`, `/v/<filecode>`).
  *
  * The page itself posts `{filecode, device}` to `/api/stream` and plays the returned HLS URL.
  */
-class VidaraExtractor(private val client: OkHttpClient, private val headers: Headers) {
+class VidaraExtractor(client: OkHttpClient, private val headers: Headers) {
 
-    private val playlistUtils by lazy { PlaylistUtils(client, headers) }
+    private val client = client.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .build()
+
+    private val playlistUtils by lazy { PlaylistUtils(this.client, headers) }
 
     fun videosFromUrl(url: String, prefix: String = "Vidara - "): List<Video> {
         val httpUrl = url.toHttpUrl()
