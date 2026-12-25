@@ -215,7 +215,12 @@ abstract class DooPlay(
                 } ?: popularAnimeRequest(page)
         }
 
-        else -> GET("$baseUrl/page/$page/?s=$query", headers)
+        else -> {
+            val searchUrl = "$baseUrl/page/$page/".toHttpUrl().newBuilder()
+                .addQueryParameter("s", query)
+                .build()
+            GET(searchUrl, headers)
+        }
     }
 
     override fun searchAnimeFromElement(element: Element): SAnime = SAnime.create().apply {
