@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -63,6 +64,20 @@ class UniversalExtractor(private val client: OkHttpClient) {
                     }
                     return super.shouldInterceptRequest(view, request)
                 }
+
+                // The player or its video is gone, there is nothing left to wait for.
+                override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                    if (request.isForMainFrame) latch.countDown()
+                }
+
+                override fun onReceivedHttpError(
+                    view: WebView,
+                    request: WebResourceRequest,
+                    errorResponse: WebResourceResponse,
+                ) {
+                    val isPlayer = request.isForMainFrame || request.url.path == RESOLVE_PATH
+                    if (isPlayer && errorResponse.statusCode in GONE_CODES) latch.countDown()
+                }
             }
 
             val loadUrl = httpUrl.newBuilder().addQueryParameter("dl", "1").build().toString()
@@ -108,6 +123,8 @@ class UniversalExtractor(private val client: OkHttpClient) {
 
     companion object {
         const val TIMEOUT_SEC: Long = 10
+        private const val RESOLVE_PATH = "/api/public/resolve"
+        private val GONE_CODES = setOf(404, 410)
         private val VIDEO_REGEX by lazy { Regex(".*\\.(mp4|m3u8|mpd)(\\?.*)?$") }
         private val CHECK_SCRIPT by lazy {
             """
