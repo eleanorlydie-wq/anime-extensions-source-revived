@@ -9,14 +9,25 @@ import keiyoushi.utils.decodeHex
 import keiyoushi.utils.parseAs
 import kotlinx.serialization.Serializable
 import okhttp3.Headers
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-class StreamupExtractor(private val client: OkHttpClient) {
+class StreamupExtractor(client: OkHttpClient) {
+
+    // A silent host must not hold up the video list for longer than this
+    private val client = client.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .build()
+
     // Credit: https://github.com/skoruppa/docchi-stremio-addon/blob/main/app/players/streamup.py
     suspend fun getVideosFromUrl(url: String, headers: Headers, prefix: String): List<Video> {
+        if (url.toHttpUrl().host.removePrefix("www.") in GONE_HOSTS) return emptyList()
+
         val videos = mutableListOf<Video>()
 
         val response = client.newCall(GET(url, headers = headers)).awaitSuccess()
@@ -107,6 +118,11 @@ class StreamupExtractor(private val client: OkHttpClient) {
         val decryptedStr = String(cipher.doFinal(ciphertext), Charsets.UTF_8)
 
         return decryptedStr.parseAs<StreamupResponse>().streaming_url
+    }
+
+    companion object {
+        // Advertising pages since June 2026
+        private val GONE_HOSTS = setOf("strmup.to", "strmup.cc", "streamup.ws")
     }
 }
 
