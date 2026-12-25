@@ -22,6 +22,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import okhttp3.Response
 import org.jsoup.nodes.Element
+import java.net.URLEncoder
 import java.util.Locale
 
 class AnimeGG :
@@ -102,13 +103,16 @@ class AnimeGG :
         val genreFilter = filterList.find { it is GenreFilter } as GenreFilter
 
         return when {
-            query.isNotBlank() -> GET("$baseUrl/search/?q=$query", headers)
+            query.isNotBlank() -> GET("$baseUrl/search/?q=${URLEncoder.encode(query, "UTF-8")}", headers)
             genreFilter.state != 0 -> GET("$baseUrl/${genreFilter.toUriPart()}/page/$page", headers)
             else -> popularAnimeRequest(page)
         }
     }
 
     override fun searchAnimeParse(response: Response): AnimesPage {
+        // An empty search shows the popular list
+        if (response.request.url.encodedPath == "/popular-series") return popularAnimeParse(response)
+
         val document = response.useAsJsoup()
         val elements = document.select(".mse")
         val animeList = elements.mapNotNull { element ->
