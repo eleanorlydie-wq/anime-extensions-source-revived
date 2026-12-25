@@ -241,7 +241,7 @@ class DeTodoPeliculas :
             else -> buildString {
                 append(
                     when {
-                        query.isNotBlank() -> "/?s=$query"
+                        query.isNotBlank() -> "/?s=${Uri.encode(query)}"
                         else -> "/"
                     },
                 )

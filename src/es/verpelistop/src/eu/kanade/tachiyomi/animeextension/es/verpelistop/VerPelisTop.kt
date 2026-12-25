@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.animeextension.es.verpelistop
 
+import android.net.Uri
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
 import aniyomi.lib.filemoonextractor.FilemoonExtractor
@@ -177,7 +178,7 @@ class VerPelisTop :
         val genreFilter = filterList.filterIsInstance<GenreFilter>().firstOrNull()
 
         return when {
-            query.isNotBlank() -> GET("$baseUrl/?s=$query", headers)
+            query.isNotBlank() -> GET("$baseUrl/?s=${Uri.encode(query)}", headers)
             genreFilter?.let { it.state != 0 } == true -> GET("$baseUrl/${genreFilter.toUriPart()}/page/$page")
             else -> popularAnimeRequest(page)
         }

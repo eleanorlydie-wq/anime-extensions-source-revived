@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.animeextension.es.animeonlineninja
 
+import android.net.Uri
 import androidx.preference.CheckBoxPreference
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
@@ -75,7 +76,7 @@ class AnimeOnlineNinja :
             else -> buildString {
                 append(
                     when {
-                        query.isNotBlank() -> "/?s=$query"
+                        query.isNotBlank() -> "/?s=${Uri.encode(query)}"
                         params.letter.isNotBlank() -> "/letra/${params.letter}/?"
                         else -> "/tendencias/?"
                     },
