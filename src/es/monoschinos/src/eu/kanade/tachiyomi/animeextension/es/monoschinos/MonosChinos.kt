@@ -28,6 +28,7 @@ import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parallelCatchingFlatMapBlocking
 import keiyoushi.utils.parallelFlatMapBlocking
 import keiyoushi.utils.useAsJsoup
+import okhttp3.Dispatcher
 import okhttp3.FormBody
 import okhttp3.Request
 import okhttp3.Response
@@ -151,8 +152,13 @@ class MonosChinos :
                 .header("x-requested-with", "XMLHttpRequest")
                 .build()
 
-            client.newCall(request).awaitSuccess().use { it.getEpisodes() }
+            episodePageClient.newCall(request).awaitSuccess().use { it.getEpisodes() }
         }
+    }
+
+    // A long series has dozens of pages
+    private val episodePageClient by lazy {
+        client.newBuilder().dispatcher(Dispatcher().apply { maxRequestsPerHost = 4 }).build()
     }
 
     override fun videoListParse(response: Response): List<Video> {
@@ -190,7 +196,15 @@ class MonosChinos :
 
     // The list is only shown once every server has answered, so a dead host must not hold it up.
     private val serverClient by lazy {
-        client.newBuilder().connectTimeout(5, TimeUnit.SECONDS).callTimeout(10, TimeUnit.SECONDS).build()
+        client.newBuilder()
+            // Here and not on the builder, because some of the extractors set longer limits of their own
+            .addInterceptor { chain ->
+                chain.withConnectTimeout(2, TimeUnit.SECONDS)
+                    .withReadTimeout(4, TimeUnit.SECONDS)
+                    .proceed(chain.request())
+            }
+            .callTimeout(10, TimeUnit.SECONDS)
+            .build()
     }
 
     private val voeExtractor by lazy { VoeExtractor(serverClient, headers) }
@@ -210,6 +224,8 @@ class MonosChinos :
         // The hosts change their domains often, the button text doesn't.
         val server = serverName.lowercase()
         return when {
+            // The domain no longer exists.
+            embedUrl.contains("filelions.top") -> emptyList()
             // These players end on a browser check, which the app would open in a hidden browser.
             embedUrl.contains("dooodster") || embedUrl.contains("playmogo") || embedUrl.contains("byse") -> emptyList()
             server.contains("dood") || embedUrl.contains("doood") -> doodExtractor.videosFromUrl(url)
