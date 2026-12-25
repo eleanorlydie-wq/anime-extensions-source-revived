@@ -47,7 +47,10 @@ class Vostfree :
     // ============================== Popular ===============================
     override fun popularAnimeSelector() = "div#dle-content div.movie-poster"
 
-    override fun popularAnimeRequest(page: Int) = GET("$baseUrl/films-vf-vostfr/page/$page/")
+    override fun popularAnimeRequest(page: Int) = GET(pageUrl("films-vf-vostfr", page))
+
+    // The site redirects "/page/1/" to the bare address
+    private fun pageUrl(path: String, page: Int) = if (page == 1) "$baseUrl/$path/" else "$baseUrl/$path/page/$page/"
 
     override fun popularAnimeFromElement(element: Element) = SAnime.create().apply {
         with(element.selectFirst("a")!!) {
@@ -91,9 +94,9 @@ class Vostfree :
 
         return when {
             query.isNotBlank() -> POST("$baseUrl/index.php?do=search", headers, formData)
-            genreFilter.state != 0 -> GET("$baseUrl/genre/${genreFilter.toUriPart()}/page/$page/")
-            typeFilter.state != 0 -> GET("$baseUrl/${typeFilter.toUriPart()}/page/$page/")
-            else -> GET("$baseUrl/animes-vostfr/page/$page/")
+            genreFilter.state != 0 -> GET(pageUrl("genre/${genreFilter.toUriPart()}", page))
+            typeFilter.state != 0 -> GET(pageUrl(typeFilter.toUriPart(), page))
+            else -> GET(pageUrl("animes-vostfr", page))
         }
     }
 
@@ -140,8 +143,13 @@ class Vostfree :
     // All players are shown together, one that doesn't answer must not hold up the others
     private val playerClient by lazy {
         client.newBuilder()
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .callTimeout(15, TimeUnit.SECONDS)
+            // Here and not on the builder, because some of the extractors set longer limits of their own
+            .addInterceptor { chain ->
+                chain.withConnectTimeout(2, TimeUnit.SECONDS)
+                    .withReadTimeout(4, TimeUnit.SECONDS)
+                    .proceed(chain.request())
+            }
+            .callTimeout(10, TimeUnit.SECONDS)
             .build()
     }
 
