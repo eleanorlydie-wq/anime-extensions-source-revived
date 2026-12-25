@@ -15,12 +15,14 @@ import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.util.asJsoup
 import keiyoushi.utils.catchingFlatMapBlocking
+import keiyoushi.utils.parallelCatchingFlatMapBlocking
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.Response
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.util.concurrent.TimeUnit
 
 class Doramogo : ParsedAnimeHttpSource() {
 
@@ -46,7 +48,7 @@ class Doramogo : ParsedAnimeHttpSource() {
 
     override fun popularAnimeFromElement(element: Element) = SAnime.create().apply {
         setUrlWithoutDomain(element.selectFirst("a")!!.attr("href"))
-        title = element.selectFirst("div.episode-info h3")!!.text()
+        title = element.selectFirst("h3")!!.text()
         thumbnail_url = element.selectFirst("img")!!.attr("abs:src")
     }
 
@@ -101,6 +103,7 @@ class Doramogo : ParsedAnimeHttpSource() {
 
         val url = "$baseUrl/search".toHttpUrl().newBuilder()
             .addPathSegment(query)
+            .apply { if (page > 1) addPathSegments("pagina/$page") }
             .addIfNotBlank("filter_audio", params.audio)
             .addIfNotBlank("filter_genre", params.genre)
             .build()
@@ -108,11 +111,11 @@ class Doramogo : ParsedAnimeHttpSource() {
         return GET(url, headers = headers)
     }
 
-    override fun searchAnimeSelector() = popularAnimeSelector()
+    override fun searchAnimeSelector() = "div.doramogo-search-result-card, " + popularAnimeSelector()
 
     override fun searchAnimeFromElement(element: Element) = popularAnimeFromElement(element)
 
-    override fun searchAnimeNextPageSelector() = null
+    override fun searchAnimeNextPageSelector() = "a.doramogo-search-next-btn"
 
     // =========================== Anime Details ============================
     override fun animeDetailsParse(document: Document) = SAnime.create().apply {
@@ -175,24 +178,19 @@ class Doramogo : ParsedAnimeHttpSource() {
             "$prefix/$slug/$t-temporada/$e/stream.m3u8"
         }
 
-        // Mirrors the site's own client-side fallback: try the primary CDN first,
-        // then the fallback CDN if the primary stream isn't reachable/valid.
-        for (base in listOfNotNull(primaryBase, fallbackBase).distinct()) {
+        // Mirrors the site's own client-side fallback: the primary CDN is preferred, the fallback CDN
+        // is used if the primary stream isn't reachable. Both are asked at once and only for their
+        // headers, because either of them may take more than ten seconds to send its answer.
+        val videoHeaders = playlistUtils.generateMasterHeaders(headers, baseUrl)
+        return listOfNotNull(primaryBase, fallbackBase).distinct().parallelCatchingFlatMapBlocking { base ->
             val streamUrl = "$base/$streamPath?nocache=${System.currentTimeMillis()}"
-
-            val isPlayableM3u8 = runCatching {
-                client.newCall(GET(streamUrl, headers)).execute().use { res ->
-                    res.isSuccessful && res.peekBody(15L).string().contains("#EXTM3U")
-                }
-            }.getOrDefault(false)
-
-            if (isPlayableM3u8) {
-                return playlistUtils.extractFromHls(streamUrl, referer = baseUrl, videoNameGen = { "Doramogo" })
-            }
-        }
-
-        return emptyList()
+            val request = Request.Builder().url(streamUrl).headers(videoHeaders).head().build()
+            streamCheckClient.newCall(request).awaitSuccess().close()
+            listOf(Video(streamUrl, "Doramogo", streamUrl, videoHeaders))
+        }.take(1)
     }
+
+    private val streamCheckClient by lazy { client.newBuilder().callTimeout(5, TimeUnit.SECONDS).build() }
 
     private val dailymotionExtractor by lazy { DailymotionExtractor(client, headers) }
     private val doramogoExtractor by lazy { DoramogoExtractor(client, headers) }
