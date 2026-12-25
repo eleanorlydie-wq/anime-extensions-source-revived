@@ -15,7 +15,7 @@ data class DailyQuality(
     val id: String? = null,
 ) {
     @Serializable
-    data class Error(val type: String)
+    data class Error(val type: String? = null)
 }
 
 @Serializable

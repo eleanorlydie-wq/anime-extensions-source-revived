@@ -13,8 +13,14 @@ import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import uy.kohesive.injekt.injectLazy
+import java.util.concurrent.TimeUnit
 
-class DailymotionExtractor(private val client: OkHttpClient, private val headers: Headers) {
+class DailymotionExtractor(client: OkHttpClient, private val headers: Headers) {
+
+    private val client = client.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .build()
 
     companion object {
         private const val DAILYMOTION_URL = "https://www.dailymotion.com"
@@ -30,7 +36,8 @@ class DailymotionExtractor(private val client: OkHttpClient, private val headers
 
     private val json: Json by injectLazy()
 
-    private val playlistUtils by lazy { PlaylistUtils(client, headers) }
+    // `this.` matters: the bare name is the constructor parameter here, which has no limits of its own.
+    private val playlistUtils by lazy { PlaylistUtils(this.client, headers) }
 
     fun videosFromUrl(url: String, prefix: String = "Dailymotion - ", baseUrl: String = "", password: String? = null): List<Video> {
         val htmlString = client.newCall(GET(url)).execute().body.string()
