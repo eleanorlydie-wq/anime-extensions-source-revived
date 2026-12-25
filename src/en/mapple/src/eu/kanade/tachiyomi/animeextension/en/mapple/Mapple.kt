@@ -64,7 +64,8 @@ class Mapple :
 
     private val apiKey: String
         get() = preferences.tmdbKeyPref.trim()
-            .ifBlank { TMDB_API_KEY }
+            // The build writes the text "null" when it was given no key
+            .ifBlank { TMDB_API_KEY.takeUnless { it == "null" }.orEmpty() }
             .ifBlank { throw Exception("TMDB API key missing. Add your own (free) key in the extension settings.") }
 
     // ============================== Popular ===============================
