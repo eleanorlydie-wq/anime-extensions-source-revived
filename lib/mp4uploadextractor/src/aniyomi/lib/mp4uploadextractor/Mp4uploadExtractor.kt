@@ -25,8 +25,10 @@ class Mp4uploadExtractor(client: OkHttpClient) {
             .set("referer", REFERER)
             .build()
 
-        // Saves the redirect to www
-        val doc = client.newCall(GET(url.replace("//mp4upload.com/", "//www.mp4upload.com/"), newHeaders)).execute().asJsoup()
+        // The bare /<code> page only offers a download, the player is on the embed page
+        val embedUrl = CODE_REGEX.find(url)?.let { "${REFERER}embed-${it.groupValues[1]}.html" } ?: url
+
+        val doc = client.newCall(GET(embedUrl, newHeaders)).execute().asJsoup()
 
         val name = if (prefix.contains(HOST_NAME, true)) prefix.trimEnd(' ', '-') else "$prefix$HOST_NAME"
 
@@ -50,6 +52,7 @@ class Mp4uploadExtractor(client: OkHttpClient) {
     }
 
     companion object {
+        private val CODE_REGEX by lazy { """//(?:www\.)?mp4upload\.com/(?:embed-)?([a-z0-9]{8,})""".toRegex() }
         private val QUALITY_REGEX by lazy { """\WHEIGHT=(\d+)""".toRegex() }
         private val TITLE_REGEX by lazy { """\d{3,4}p""".toRegex() }
         private const val HOST_NAME = "Mp4Upload"
