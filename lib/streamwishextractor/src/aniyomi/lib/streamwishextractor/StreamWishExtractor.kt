@@ -19,9 +19,16 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import org.jsoup.Jsoup
+import java.util.concurrent.TimeUnit
 
-class StreamWishExtractor(private val client: OkHttpClient, private val headers: Headers) {
-    private val playlistUtils by lazy { PlaylistUtils(client, headers) }
+class StreamWishExtractor(client: OkHttpClient, private val headers: Headers) {
+    private val client = client.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .build()
+
+    // `this.` matters: the bare name is the constructor parameter here, which has no limits of its own.
+    private val playlistUtils by lazy { PlaylistUtils(this.client, headers) }
     private val json = Json {
         isLenient = true
         ignoreUnknownKeys = true
@@ -38,13 +45,25 @@ class StreamWishExtractor(private val client: OkHttpClient, private val headers:
         val id = getEmbedId(url)
 
         // If id is already an absolute URL, avoid iterating over all DOMAINS and reuse it directly.
-        // Otherwise try the original host first (StreamWish clones such as hglink.to), then the known domains.
+        // Otherwise start with the domain that serves the player itself: the ids are shared, and most
+        // other hosts (streamwish.to, hglink.to...) only answer with a loader page. The original host
+        // comes next, for clones with ids of their own. Some files are "locked" on the bare path but
+        // play on /e/<id>, so that one is tried last.
         val isAbsoluteId = id.startsWith("https://") || id.startsWith("http://")
         val candidates = if (isAbsoluteId) {
             listOfNotNull(UrlUtils.fixUrl(id))
         } else {
-            listOf(embedUrl.toString()) + DOMAINS.mapNotNull { UrlUtils.fixUrl(id, "https://$it") }
+            listOf(
+                "https://$MAIN_DOMAIN/$id",
+                embedUrl.toString(),
+                "https://$SECOND_DOMAIN/$id",
+                "https://$MAIN_DOMAIN/e/$id",
+            )
         }
+
+        // The pages of one file name the same playlist and only sign it anew. Coming across it again
+        // means that its server has just failed to answer, so it is not worth waiting for twice.
+        val askedPlaylists = mutableSetOf<String>()
 
         for (fullUrl in candidates.distinct()) {
             try {
@@ -100,11 +119,15 @@ class StreamWishExtractor(private val client: OkHttpClient, private val headers:
                 }
 
                 if (masterUrl != null) {
+                    val masterHttpUrl = masterUrl.toHttpUrlOrNull()
+                    val playlistAddress = masterHttpUrl?.let { it.host + it.encodedPath } ?: masterUrl
+                    if (!askedPlaylists.add(playlistAddress)) return emptyList()
+
                     val subtitleList = extractSubtitles(scriptBody)
 
                     return playlistUtils.extractFromHls(
                         playlistUrl = masterUrl,
-                        referer = masterUrl.toHttpUrlOrNull()
+                        referer = masterHttpUrl
                             ?.let { "${it.scheme}://${it.host}/" }
                             ?: "https://${url.toHttpUrl().host}/",
                         videoNameGen = videoNameGen,
@@ -127,7 +150,7 @@ class StreamWishExtractor(private val client: OkHttpClient, private val headers:
 
     private fun getEmbedUrl(url: String): String = if (url.contains("/f/")) {
         val videoId = url.substringAfter("/f/")
-        "https://streamwish.com/$videoId"
+        "https://$MAIN_DOMAIN/$videoId"
     } else {
         url
     }
@@ -165,10 +188,7 @@ class StreamWishExtractor(private val client: OkHttpClient, private val headers:
     companion object {
         private val M3U8_REGEX by lazy { Regex("""https[^"]*m3u8[^"]*""") }
         private val FIX_TRACKS_REGEX by lazy { Regex("""(?<!")(file|kind|label)(?!")""") }
-        private val DOMAINS = listOf(
-            "streamwish.com",
-            "niramirus.com",
-            "medixiru.com",
-        )
+        private const val MAIN_DOMAIN = "niramirus.com"
+        private const val SECOND_DOMAIN = "medixiru.com"
     }
 }
