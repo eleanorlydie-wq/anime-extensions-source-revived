@@ -137,7 +137,15 @@ class Docchi :
 
     // The list is only shown once every server has answered, so a dead host must not hold it up.
     private val serverClient by lazy {
-        client.newBuilder().connectTimeout(5, TimeUnit.SECONDS).callTimeout(10, TimeUnit.SECONDS).build()
+        client.newBuilder()
+            // Here and not on the builder, because some of the extractors set longer limits of their own
+            .addInterceptor { chain ->
+                chain.withConnectTimeout(2, TimeUnit.SECONDS)
+                    .withReadTimeout(4, TimeUnit.SECONDS)
+                    .proceed(chain.request())
+            }
+            .callTimeout(10, TimeUnit.SECONDS)
+            .build()
     }
 
     private val vkExtractor by lazy { VkExtractor(serverClient, headers) }
