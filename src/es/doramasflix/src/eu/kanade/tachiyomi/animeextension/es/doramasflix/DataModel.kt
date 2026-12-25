@@ -3,94 +3,88 @@ package eu.kanade.tachiyomi.animeextension.es.doramasflix
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
-// -----------------------Season models------------------------//
+// -----------------------Details models------------------------//
 @Serializable
-data class SeasonModel(
-    val data: DataSeason = DataSeason(),
+data class DataDetails(
+    val detailDorama: Details? = null,
+    val detailMovie: Details? = null,
 )
 
 @Serializable
-data class DataSeason(
-    val listSeasons: List<ListSeason> = emptyList(),
+data class Details(
+    @SerialName("_id")
+    val id: String,
+    val name: String,
+    @SerialName("name_es")
+    val nameEs: String? = null,
+    val overview: String? = null,
+    @SerialName("poster_path")
+    val posterPath: String? = null,
+    val poster: String? = null,
+    val isFinish: Boolean? = null,
+    val genres: List<NamedItem>? = null,
+    val networks: List<NamedItem>? = null,
+    val cast: List<NamedItem>? = null,
+    val seasons: List<Season>? = null,
 )
 
 @Serializable
-data class ListSeason(
-    val slug: String,
+data class NamedItem(
+    val name: String? = null,
+)
+
+@Serializable
+data class Season(
     @SerialName("season_number")
     val seasonNumber: Long,
-    @SerialName("poster_path")
-    val posterPath: String?,
-    @SerialName("air_date")
-    val airDate: String?,
-    @SerialName("serie_name")
-    val serieName: String?,
-    val poster: String?,
-    @SerialName("__typename")
-    val typename: String,
+    val emision: Boolean? = null,
 )
 
 // -----------------------Episode Model------------------------//
 @Serializable
-data class EpisodeModel(
-    val data: DataEpisode = DataEpisode(),
+data class DataEpisode(
+    val paginationEpisode: PaginationEpisode,
 )
 
 @Serializable
-data class DataEpisode(
-    val listEpisodes: List<ListEpisode> = emptyList(),
+data class PaginationEpisode(
+    val pageInfo: PageInfo,
+    val items: List<ListEpisode> = emptyList(),
 )
 
 @Serializable
 data class ListEpisode(
     @SerialName("_id")
     val id: String,
-    val name: String?,
+    val name: String? = null,
     val slug: String,
-    @SerialName("serie_name")
-    val serieName: String?,
-    @SerialName("serie_name_es")
-    val serieNameEs: String?,
     @SerialName("air_date")
-    val airDate: String?,
+    val airDate: String? = null,
     @SerialName("season_number")
-    val seasonNumber: Long?,
+    val seasonNumber: Long? = null,
     @SerialName("episode_number")
-    val episodeNumber: Long?,
-    val poster: String?,
-    @SerialName("__typename")
-    val typename: String,
+    val episodeNumber: Long? = null,
 )
 
 // -----------------------Pagination Model------------------------//
 
 @Serializable
-data class PaginationModel(
-    val data: DataPagination = DataPagination(),
-)
-
-@Serializable
 data class DataPagination(
-    val paginationDorama: PaginationDorama? = null,
-    val paginationMovie: PaginationDorama? = null,
+    val paginationDorama: Pagination? = null,
+    val paginationMovie: Pagination? = null,
+    val searchFullDoramas: Pagination? = null,
+    val searchFullMovies: Pagination? = null,
 )
 
 @Serializable
-data class PaginationDorama(
-    val count: Long,
+data class Pagination(
     val pageInfo: PageInfo,
     val items: List<Item> = emptyList(),
-    @SerialName("__typename")
-    val typename: String,
 )
 
 @Serializable
 data class PageInfo(
-    val currentPage: Long,
-    val hasNextPage: Boolean,
-    val hasPreviousPage: Boolean,
-    @SerialName("__typename")
-    val typename: String,
+    val hasNextPage: Boolean = false,
 )
 
 @Serializable
@@ -99,49 +93,11 @@ data class Item(
     val id: String,
     val name: String,
     @SerialName("name_es")
-    val nameEs: String?,
+    val nameEs: String? = null,
     val slug: String,
-    val names: String?,
-    val overview: String?,
     @SerialName("poster_path")
-    val posterPath: String?,
-    val poster: String?,
-    val genres: List<Genre> = emptyList(),
-    @SerialName("__typename")
-    val typename: String,
-)
-
-@Serializable
-data class Genre(
-    val name: String?,
-    val slug: String?,
-    @SerialName("__typename")
-    val typename: String?,
-)
-
-// -----------------------Search Model------------------------//
-@Serializable
-data class SearchModel(
-    val data: Data = Data(),
-)
-
-@Serializable
-data class Data(
-    val searchDorama: List<SearchDorama> = emptyList(),
-    val searchMovie: List<SearchDorama> = emptyList(),
-)
-
-@Serializable
-data class SearchDorama(
-    @SerialName("_id")
-    val id: String,
-    val slug: String,
-    val name: String,
-    @SerialName("name_es")
-    val nameEs: String?,
-    @SerialName("poster_path")
-    val posterPath: String?,
-    val poster: String?,
+    val posterPath: String? = null,
+    val poster: String? = null,
     @SerialName("__typename")
     val typename: String,
 )
