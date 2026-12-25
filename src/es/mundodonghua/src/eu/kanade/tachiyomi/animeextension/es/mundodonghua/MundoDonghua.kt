@@ -113,6 +113,9 @@ class MundoDonghua :
                 "amagi" -> VoeExtractor(client, headers).videosFromUrl(url)
 
                 "fmoon" -> {
+                    // Byse only plays on the pages it allows and refuses other players
+                    if ("byse" in url) return@parallelCatchingFlatMapBlocking emptyList()
+
                     val newHeaders = headers.newBuilder()
                         .set("Origin", "https://${url.toHttpUrl().host}")
                         .build()
