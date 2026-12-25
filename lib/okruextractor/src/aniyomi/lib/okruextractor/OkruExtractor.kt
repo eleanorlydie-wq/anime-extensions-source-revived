@@ -15,9 +15,13 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import okhttp3.Headers
 import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
 
-class OkruExtractor(private val client: OkHttpClient, private val headers: Headers = commonEmptyHeaders) {
-    private val playlistUtils by lazy { PlaylistUtils(client) }
+class OkruExtractor(client: OkHttpClient, private val headers: Headers = commonEmptyHeaders) {
+    private val client = client.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .build()
 
     private fun fixQuality(quality: String): String {
         val qualities = listOf(
@@ -34,13 +38,21 @@ class OkruExtractor(private val client: OkHttpClient, private val headers: Heade
     }
 
     suspend fun videosFromUrl(url: String, prefix: String = "", fixQualities: Boolean = true): List<Video> {
-        val document = client.newCall(GET(url, headers)).awaitSuccess().useAsJsoup()
+        val response = client.newCall(GET(url, headers)).awaitSuccess()
+
+        // The streams refuse a player whose User-Agent differs from the one that opened this page
+        val videoHeaders = headers.newBuilder().apply {
+            response.request.header("User-Agent")?.let { set("User-Agent", it) }
+        }.build()
+        val playlistUtils = PlaylistUtils(client, videoHeaders)
+
+        val document = response.useAsJsoup()
         val videoString = document.selectFirst("div[data-options]")
             ?.attr("data-options")
             ?: return emptyList<Video>()
 
         parseMetadata(videoString)?.let { metadata ->
-            val videos = videosFromMetadata(metadata, prefix, fixQualities)
+            val videos = videosFromMetadata(metadata, playlistUtils, videoHeaders, prefix, fixQualities)
             if (videos.isNotEmpty()) return videos
         }
 
@@ -53,7 +65,7 @@ class OkruExtractor(private val client: OkHttpClient, private val headers: Heade
                 val playlistUrl = videoString.extractLink("ondemandDash")
                 playlistUtils.extractFromDash(playlistUrl, videoNameGen = { "Okru:$it".addPrefix(prefix) })
             }
-            else -> videosFromJson(videoString, prefix, fixQualities)
+            else -> videosFromJson(videoString, videoHeaders, prefix, fixQualities)
         }
     }
 
@@ -72,7 +84,13 @@ class OkruExtractor(private val client: OkHttpClient, private val headers: Heade
         }
     }.getOrNull()
 
-    private fun videosFromMetadata(metadata: JsonObject, prefix: String, fixQualities: Boolean): List<Video> {
+    private fun videosFromMetadata(
+        metadata: JsonObject,
+        playlistUtils: PlaylistUtils,
+        videoHeaders: Headers,
+        prefix: String,
+        fixQualities: Boolean,
+    ): List<Video> {
         fun JsonElement?.str() = (this as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
 
         metadata["ondemandHls"].str()?.let { hls ->
@@ -90,7 +108,7 @@ class OkruExtractor(private val client: OkHttpClient, private val headers: Heade
             val videoUrl = obj["url"].str()?.takeIf { it.startsWith("https://") } ?: return@mapNotNull null
             val name = obj["name"].str() ?: return@mapNotNull null
             val quality = if (fixQualities) fixQuality(name) else name
-            Video(videoUrl, "Okru:$quality".addPrefix(prefix), videoUrl)
+            Video(videoUrl, "Okru:$quality".addPrefix(prefix), videoUrl, videoHeaders)
         }
     }
 
@@ -102,7 +120,7 @@ class OkruExtractor(private val client: OkHttpClient, private val headers: Heade
         .substringBefore("\\\"")
         .replace("\\\\u0026", "&")
 
-    private fun videosFromJson(videoString: String, prefix: String = "", fixQualities: Boolean = true): List<Video> {
+    private fun videosFromJson(videoString: String, videoHeaders: Headers, prefix: String, fixQualities: Boolean): List<Video> {
         val arrayData = videoString.substringAfter("\\\"videos\\\":[{\\\"name\\\":\\\"")
             .substringBefore("]")
 
@@ -114,7 +132,7 @@ class OkruExtractor(private val client: OkHttpClient, private val headers: Heade
             val videoQuality = "Okru:$quality".addPrefix(prefix)
 
             if (videoUrl.startsWith("https://")) {
-                Video(videoUrl, videoQuality, videoUrl)
+                Video(videoUrl, videoQuality, videoUrl, videoHeaders)
             } else {
                 null
             }
