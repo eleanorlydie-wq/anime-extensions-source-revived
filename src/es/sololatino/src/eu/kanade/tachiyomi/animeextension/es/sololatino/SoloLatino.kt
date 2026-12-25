@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.animeextension.es.sololatino
 
+import android.net.Uri
 import android.util.Base64
 import android.util.Log
 import androidx.preference.ListPreference
@@ -533,21 +534,14 @@ class SoloLatino :
             else -> buildString {
                 append(
                     when {
-                        query.isNotBlank() -> "/?s=$query"
-                        else -> "/"
+                        query.isNotBlank() -> "/?s=${Uri.encode(query)}"
+                        params.type == "serie" -> "/series"
+                        params.type == "pelicula" -> "/peliculas"
+                        params.type == "anime" -> "/animes"
+                        params.type == "toon" -> "/genre_series/toons"
+                        params.type == "todos" -> "/"
+                        else -> "/tendencias"
                     },
-                )
-
-                append(
-                    when (params.type) {
-                        "serie" -> "series"
-                        "pelicula" -> "peliculas"
-                        "anime" -> "animes"
-                        "toon" -> "genre_series/toons"
-                        "todos" -> ""
-                        else -> "tendencias"
-                    },
-
                 )
 
                 if (params.isInverted) append("&orden=asc")
