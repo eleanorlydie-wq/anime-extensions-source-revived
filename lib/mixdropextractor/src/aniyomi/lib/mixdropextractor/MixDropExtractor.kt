@@ -9,8 +9,14 @@ import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import java.net.URLDecoder
+import java.util.concurrent.TimeUnit
 
-class MixDropExtractor(private val client: OkHttpClient) {
+class MixDropExtractor(client: OkHttpClient) {
+    private val client = client.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .build()
+
     fun videoFromUrl(
         url: String,
         lang: String = "",
@@ -34,10 +40,12 @@ class MixDropExtractor(private val client: OkHttpClient) {
             ?.takeIf(String::isNotBlank)
             ?: return emptyList()
 
-        val videoUrl = "https:" + unpacked.substringAfter("Core.wurl=\"")
-            .substringBefore("\"")
+        val videoUrl = unpacked.substringAfter("Core.wurl=\"", "").substringBefore("\"")
+            .takeIf(String::isNotBlank)
+            ?.let { "https:$it" }
+            ?: return emptyList()
 
-        val subs = unpacked.substringAfter("Core.remotesub=\"").substringBefore('"')
+        val subs = unpacked.substringAfter("Core.remotesub=\"", "").substringBefore('"')
             .takeIf(String::isNotBlank)
             ?.let { listOf(Track(URLDecoder.decode(it, "utf-8"), "sub")) }
             ?: emptyList()
