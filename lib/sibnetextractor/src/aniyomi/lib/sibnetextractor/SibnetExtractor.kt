@@ -6,8 +6,15 @@ import eu.kanade.tachiyomi.util.asJsoup
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
 
-class SibnetExtractor(private val client: OkHttpClient) {
+class SibnetExtractor(client: OkHttpClient) {
+
+    // The host does not accept connections from everywhere, so do not wait long for one.
+    private val client = client.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .build()
 
     fun videosFromUrl(url: String, prefix: String = ""): List<Video> {
         val videoList = mutableListOf<Video>()

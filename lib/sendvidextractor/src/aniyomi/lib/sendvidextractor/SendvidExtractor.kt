@@ -7,9 +7,16 @@ import eu.kanade.tachiyomi.util.asJsoup
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
 
-class SendvidExtractor(private val client: OkHttpClient, private val headers: Headers) {
-    private val playlistUtils by lazy { PlaylistUtils(client, headers) }
+class SendvidExtractor(client: OkHttpClient, private val headers: Headers) {
+    private val client = client.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .build()
+
+    // `this.` matters: the bare name is the constructor parameter here, which has no limits of its own.
+    private val playlistUtils by lazy { PlaylistUtils(this.client, headers) }
 
     fun videosFromUrl(url: String, prefix: String = ""): List<Video> {
         val document = client.newCall(GET(url, headers)).execute().asJsoup()
